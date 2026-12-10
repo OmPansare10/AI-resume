@@ -3,7 +3,7 @@
  * -----------------------------------------
  * Measures actual rendered content and dynamically optimizes vertical spacing,
  * section margins, item gaps, bullet line-heights, and typography so that:
- * 1. Short resumes keep their natural whitespace at the bottom of the page.
+ * 1. Short resumes expand within readable font and spacing limits.
  * 2. Dense resumes are compacted against the A4 page height (1123px @ 96 DPI).
  * 3. Priority order strictly followed:
  *    - Normalize section margins and paragraph spacing.
@@ -21,251 +21,92 @@ export const A4_HEIGHT_PX = 1123;
 export const A4_WIDTH_PX = 794;
 
 /**
- * Calculates optimal dynamic CSS layout properties for a single-page resume
- * based on actual DOM measurements.
- *
- * @param {HTMLElement} container - The resume paper DOM element.
- * @param {Object} options - Custom configuration overrides.
- * @returns {Object} Layout metrics and computed CSS custom properties.
+ * Fit the actual A4 paper by changing typography and spacing, never by scaling.
+ * Fill is measured inside the page padding, with min-height temporarily disabled.
  */
 export function computeSinglePageLayout(container, options = {}) {
-  const defaultLayout = {
-    cssVars: {},
-    isOverflowing: false,
-    overflowPx: 0,
-    utilizationPct: 100,
-    fitStatus: "normal"
-  };
-
-  if (!container || typeof container.querySelectorAll !== "function" || !container.style) {
-    return defaultLayout;
+  if (!container?.style) {
+    return { cssVars: {}, isOverflowing: false, overflowPx: 0, utilizationPct: 0, fitStatus: "normal" };
   }
 
-  try {
-
-  // Count key structural elements
-  const sections = container.querySelectorAll(".resume-paper-block");
-  const expItems = container.querySelectorAll(".resume-exp-item");
-  const projItems = container.querySelectorAll(".resume-proj-item");
-  const eduItems = container.querySelectorAll(".resume-edu-item");
-  const bullets = container.querySelectorAll(".exp-bullets > li, .proj-bullets > li, .cert-list > li");
-
-  const numSections = Math.max(1, sections.length);
-  const numItems = Math.max(1, expItems.length + projItems.length + eduItems.length);
-  const numBullets = Math.max(1, bullets.length);
-
-  // Set minHeight to 0px temporarily to measure true unconstrained natural height
-  const savedMinHeight = container.style.minHeight;
-  container.style.minHeight = "0px";
-
-  // Set baseline measurement styles temporarily to obtain natural unexpanded height
-  container.style.setProperty("--page-padding-y", "20px");
-  container.style.setProperty("--page-padding-x", "48px");
-  container.style.setProperty("--section-gap", "5px");
-  container.style.setProperty("--section-title-margin-bottom", "2px");
-  container.style.setProperty("--item-gap", "3px");
-  container.style.setProperty("--bullet-gap", "1px");
-  container.style.setProperty("--bullet-line-height", "1.26");
-  container.style.setProperty("--body-line-height", "1.28");
-  container.style.setProperty("--body-font-size", "9.8px");
-  container.style.setProperty("--heading-font-size", "11px");
-  container.style.setProperty("--name-font-size", "19px");
-  container.style.setProperty("--header-margin-bottom", "6px");
-
-  // Force layout flush and measure natural unconstrained scrollHeight
-  const rawHeight = container.scrollHeight;
-  container.style.minHeight = savedMinHeight || "";
   const targetHeight = options.targetHeight || A4_HEIGHT_PX;
-  
-  // Available height inside target A4 page
-  const availableDelta = targetHeight - rawHeight;
-
-  // Leave short resumes at their natural spacing; do not stretch them to fill A4.
-  if (availableDelta >= 0) {
-    return {
-      cssVars: {}, isOverflowing: false, overflowPx: 0,
-      measuredHeight: rawHeight, rawHeight,
-      utilizationPct: Math.min(100, Math.round(rawHeight / targetHeight * 100)),
-      fitStatus: 'balanced'
-    };
-  }
-
-  let computedVars = {};
-  let isOverflowing = false;
-  let overflowPx = 0;
-  let utilizationPct = 100;
-  let fitStatus = "balanced";
-
-  if (availableDelta > 30) {
-    // -------------------------------------------------------------------------
-    // SCENARIO 1: SUBSTANTIAL UNUSED SPACE AT BOTTOM (AvailableDelta > 30px)
-    // Distribute availableDelta proportionally across sections, items, and bullets
-    // so content fills the entire page beautifully and naturally.
-    // -------------------------------------------------------------------------
-    fitStatus = "expanded";
-
-    // Space distribution weights:
-    // 15% to page padding top & bottom
-    // 35% to section gaps
-    // 25% to item gaps
-    // 15% to bullet gaps & line height
-    // 10% to header margin & summary
-    const padBudget = availableDelta * 0.15;
-    const secBudget = availableDelta * 0.35;
-    const itemBudget = availableDelta * 0.25;
-    const bulletBudget = availableDelta * 0.15;
-
-    // 1. Page padding: expand from 18px up to 34px
-    const addedPadPerSide = Math.min(16, padBudget / 2);
-    const pagePaddingY = Math.round(18 + addedPadPerSide);
-
-    // 2. Section gaps: expand from 5px up to 18px
-    const addedSecGap = Math.min(13, secBudget / numSections);
-    const sectionGap = Math.round((5 + addedSecGap) * 10) / 10;
-    const sectionTitleMarginBottom = Math.round((2 + addedSecGap * 0.3) * 10) / 10;
-
-    // 3. Item gaps: expand from 3px up to 12px
-    const addedItemGap = Math.min(9, itemBudget / numItems);
-    const itemGap = Math.round((3 + addedItemGap) * 10) / 10;
-
-    // 4. Bullet gaps and line height
-    const addedBulletGap = Math.min(3.5, bulletBudget / numBullets);
-    const bulletGap = Math.round((1 + addedBulletGap) * 10) / 10;
-    
-    // Line height scaling: from 1.28 up to 1.45
-    const lineGrowthRatio = Math.min(0.18, availableDelta / 900);
-    const bodyLineHeight = (1.28 + lineGrowthRatio).toFixed(2);
-    const bulletLineHeight = (1.26 + lineGrowthRatio).toFixed(2);
-
-    // 5. Header margin: expand from 6px up to 16px
-    const headerMarginBottom = Math.min(16, Math.round(6 + availableDelta * 0.04));
-
-    // 6. Font size gentle scaling if resume is very short (e.g. only 1 experience or 2 projects)
-    let bodyFontSize = "9.8px";
-    let headingFontSize = "11px";
-    let nameFontSize = "19px";
-    if (availableDelta > 200 && numBullets < 10) {
-      bodyFontSize = "10.5px";
-      headingFontSize = "12px";
-      nameFontSize = "21px";
-    } else if (availableDelta > 100) {
-      bodyFontSize = "10.0px";
-      headingFontSize = "11.5px";
-      nameFontSize = "20px";
-    }
-
-    computedVars = {
-      "--page-padding-y": `${pagePaddingY}px`,
-      "--page-padding-x": "50px",
-      "--section-gap": `${sectionGap}px`,
-      "--section-title-margin-bottom": `${sectionTitleMarginBottom}px`,
-      "--item-gap": `${itemGap}px`,
-      "--bullet-gap": `${bulletGap}px`,
-      "--bullet-line-height": bulletLineHeight,
-      "--body-line-height": bodyLineHeight,
-      "--body-font-size": bodyFontSize,
-      "--heading-font-size": headingFontSize,
-      "--name-font-size": nameFontSize,
-      "--header-margin-bottom": `${headerMarginBottom}px`
-    };
-
-    utilizationPct = Math.min(100, Math.round((rawHeight / targetHeight) * 100));
-
-  } else if (availableDelta >= 0) {
-    // -------------------------------------------------------------------------
-    // SCENARIO 2: OPTIMAL NATURAL FIT (0 to 30px remaining)
-    // Content naturally fills 97-100% of the page!
-    // -------------------------------------------------------------------------
-    fitStatus = "balanced";
-    const microSec = Math.round((5 + availableDelta / numSections) * 10) / 10;
-    computedVars = {
-      "--page-padding-y": "20px",
-      "--page-padding-x": "48px",
-      "--section-gap": `${microSec}px`,
-      "--section-title-margin-bottom": "2.5px",
-      "--item-gap": "3.5px",
-      "--bullet-gap": "1.2px",
-      "--bullet-line-height": "1.28",
-      "--body-line-height": "1.30",
-      "--body-font-size": "9.8px",
-      "--heading-font-size": "11px",
-      "--name-font-size": "19px",
-      "--header-margin-bottom": "7px"
-    };
-    utilizationPct = 100;
-
-  } else {
-    // -------------------------------------------------------------------------
-    // SCENARIO 3: OVERFLOW (availableDelta < 0)
-    // Content exceeds A4 page: Intelligently compact spacing first!
-    // -------------------------------------------------------------------------
-    const overAmount = Math.abs(availableDelta);
-
-    if (overAmount <= 240) {
-      // Mild to medium overflow: Can be fully absorbed by intelligent micro-compacting!
-      fitStatus = "compacted";
-      computedVars = {
-        "--page-padding-y": "12px",
-        "--page-padding-x": "42px",
-        "--section-gap": "2.2px",
-        "--section-title-margin-bottom": "1.0px",
-        "--item-gap": "1.6px",
-        "--bullet-gap": "0.3px",
-        "--bullet-line-height": "1.18",
-        "--body-line-height": "1.20",
-        "--body-font-size": "9.0px",
-        "--heading-font-size": "10.0px",
-        "--name-font-size": "16.5px",
-        "--header-margin-bottom": "3px"
-      };
-    } else {
-      // Significant overflow: Apply minimum safe readable compaction and flag overflow
-      fitStatus = "overflow";
-      isOverflowing = true;
-      overflowPx = Math.round(overAmount);
-      computedVars = {
-        "--page-padding-y": "12px",
-        "--page-padding-x": "42px",
-        "--section-gap": "3px",
-        "--section-title-margin-bottom": "1px",
-        "--item-gap": "1.8px",
-        "--bullet-gap": "0.4px",
-        "--bullet-line-height": "1.18",
-        "--body-line-height": "1.20",
-        "--body-font-size": "9.0px",
-        "--heading-font-size": "9.8px",
-        "--name-font-size": "16.5px",
-        "--header-margin-bottom": "4px"
-      };
-    }
-  }
-
-  // Apply the computed CSS custom properties to the container
-  Object.entries(computedVars).forEach(([key, val]) => {
-    container.style.setProperty(key, val);
+  const previousMinHeight = container.style.minHeight;
+  const values = { font: 10.5, line: 1.35, section: 10, bullet: 2, item: 3.5 };
+  const vars = () => ({
+    "--page-padding-y": "20px",
+    "--page-padding-x": "48px",
+    "--body-font-size": `${values.font}px`,
+    "--body-line-height": values.line.toFixed(2),
+    "--bullet-line-height": values.line.toFixed(2),
+    "--section-gap": `${values.section}px`,
+    "--bullet-gap": `${values.bullet}px`,
+    "--item-gap": `${values.item}px`,
+    "--section-title-margin-bottom": "2px",
+    "--heading-font-size": "11px",
+    "--name-font-size": "19px",
+    "--header-margin-bottom": "6px"
   });
-
-  // Second pass: measure final rendered height after styles applied
-  const prevMinH = container.style.minHeight;
-  container.style.minHeight = "0px";
-  const finalHeight = container.scrollHeight;
-  container.style.minHeight = prevMinH || "";
-  // Safe A4 tolerance for browser subpixel font antialiasing (up to 35px)
-  const finalOverflow = finalHeight > targetHeight;
-  const finalUtilization = Math.min(100, Math.round((finalHeight / targetHeight) * 100));
-
-  return {
-    cssVars: computedVars,
-    isOverflowing: finalOverflow,
-    overflowPx: finalOverflow ? Math.round(finalHeight - targetHeight) : 0,
-    measuredHeight: finalHeight,
-    rawHeight,
-    utilizationPct: finalUtilization,
-    fitStatus: finalOverflow ? "overflow" : fitStatus
+  const apply = () => {
+    Object.entries(vars()).forEach(([key, value]) => container.style.setProperty(key, value));
   };
-  } catch (err) {
-    console.warn("computeSinglePageLayout safe fallback on error:", err);
-    return defaultLayout;
+  const measure = () => {
+    apply();
+    const style = getComputedStyle(container);
+    const padding = parseFloat(style.paddingTop) + parseFloat(style.paddingBottom);
+    const usable = Math.max(1, targetHeight - padding - 2);
+    const content = Math.max(0, container.scrollHeight - padding);
+    return { content, usable, ratio: content / usable, height: container.scrollHeight };
+  };
+  try {
+    container.style.minHeight = "0px";
+    let current = measure();
+    const rawHeight = current.height;
+
+    if (current.ratio > 1) {
+      while (current.ratio > 1 && values.font > 9.5) {
+        values.font = Math.max(9.5, values.font - 0.25);
+        current = measure();
+      }
+      while (current.ratio > 1 && (values.section > 2 || values.bullet > 0 || values.item > 1 || values.line > 1.16)) {
+        values.section = Math.max(2, values.section - 0.5);
+        values.bullet = Math.max(0, Math.round((values.bullet - 0.1) * 10) / 10);
+        values.item = Math.max(1, Math.round((values.item - 0.1) * 10) / 10);
+        values.line = Math.max(1.16, Math.round((values.line - 0.01) * 100) / 100);
+        current = measure();
+      }
+    } else if (current.ratio < 0.92) {
+      // Respect the 98% ceiling even when a single line wrap is a large step.
+      const tryStep = (change, undo) => {
+        change();
+        const next = measure();
+        if (next.ratio > 0.98) { undo(); current = measure(); return false; }
+        current = next;
+        return true;
+      };
+      while (current.ratio < 0.95 && (values.section < 22 || values.line < 1.50)) {
+        const old = { ...values };
+        if (!tryStep(() => {
+          values.section = Math.min(22, values.section + 0.5);
+          values.line = Math.min(1.50, Math.round((values.line + 0.01) * 100) / 100);
+        }, () => Object.assign(values, old))) break;
+      }
+      while (current.ratio < 0.95 && values.font < 11.5) {
+        const old = values.font;
+        if (!tryStep(() => { values.font = Math.min(11.5, values.font + 0.25); },
+          () => { values.font = old; })) break;
+      }
+    }
+
+    const isOverflowing = current.ratio > 1;
+    return {
+      cssVars: vars(), isOverflowing,
+      overflowPx: isOverflowing ? Math.ceil(current.content - current.usable) : 0,
+      measuredHeight: current.height, rawHeight,
+      utilizationPct: Math.round(current.ratio * 100),
+      fitStatus: isOverflowing ? "overflow" : current.ratio < 0.95 ? "underfilled" : "balanced"
+    };
+  } finally {
+    container.style.minHeight = previousMinHeight;
   }
 }
 

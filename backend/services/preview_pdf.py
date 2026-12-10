@@ -43,26 +43,18 @@ async def render_preview_pdf(preview_html: str, preview_css: str) -> bytes:
                 + preview_html + '</body></html>', wait_until="load"
             )
             await page.evaluate("document.fonts.ready")
-            # Scale the full page only when content exceeds A4. Chromium retains
-            # text and hyperlink annotations when applying PDF print scaling.
+            # The browser preview supplies its fitted CSS variables. Do not apply
+            # a second, export-only zoom: that would change the PDF typography.
             height = await page.locator('.single-page-resume-paper').evaluate(
                 '(el) => Math.max(el.scrollHeight, el.getBoundingClientRect().height)'
             )
-            scale = min(1.0, (297 * 96 / 25.4 - 12) / height)
-            if scale < 0.1:
-                raise ValueError("Resume is too long to fit on one A4 page")
-            if height <= 1123:
-                scale = 1.0
-            for _ in range(12):
-                await page.locator('.single-page-resume-paper').evaluate(
-                    '(el, scale) => { el.style.zoom = scale; }', scale
-                )
-                pdf = await page.pdf(format="A4", print_background=True, prefer_css_page_size=True,
-                                     margin={"top": "0", "right": "0", "bottom": "0", "left": "0"})
-                with pymupdf.open(stream=pdf, filetype="pdf") as doc:
-                    if len(doc) == 1:
-                        return pdf
-                scale *= 0.95
-            raise ValueError("Resume could not be fitted on a single A4 page")
+            if height > 1123:
+                raise ValueError("Preview exceeds A4 on the export server; check its fonts or shorten the resume")
+            pdf = await page.pdf(format="A4", print_background=True, prefer_css_page_size=True,
+                                 margin={"top": "0", "right": "0", "bottom": "0", "left": "0"})
+            with pymupdf.open(stream=pdf, filetype="pdf") as doc:
+                if len(doc) != 1:
+                    raise ValueError("Preview does not fit on one A4 page on the export server")
+            return pdf
         finally:
             await browser.close()

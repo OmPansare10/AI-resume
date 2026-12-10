@@ -709,14 +709,23 @@ def render_docx_bytes_from_resume_data(resume_data: Dict[str, Any], single_page:
                 return min(36, max(3, float(typography.get(key, default)) * 0.75))
             except (TypeError, ValueError):
                 return default * 0.75
+        def css_gap(key, default):
+            try:
+                return Pt(min(36, max(0, float(typography.get(key, default)) * 0.75)))
+            except (TypeError, ValueError):
+                return Pt(default * 0.75)
         name_pt = css_pt("name_px", 19)
         sec_pt = css_pt("heading_px", 11)
         body_pt = css_pt("body_px", 9.8)
         hdr_pt = css_pt("header_px", 10.5)
         bullet_pt = css_pt("bullet_px", 9.8)
-        sec_before, sec_after = Pt(3.75), Pt(1.5)
-        bullet_after, item_before = Pt(0.75), Pt(2.25)
-        line_sp = 1.28
+        sec_before, sec_after = css_gap("section_gap_px", 10), Pt(1.5)
+        bullet_after = css_gap("bullet_gap_px", 2)
+        item_before = css_gap("item_gap_px", 3.5)
+        try:
+            line_sp = min(1.5, max(1.16, float(typography.get("line_height", 1.35))))
+        except (TypeError, ValueError):
+            line_sp = 1.35
     else:
         name_pt, sec_pt, body_pt, hdr_pt, bullet_pt = 20.0, 10.5, 9.5, 10.0, 9.2
         sec_before, sec_after, bullet_after, item_before, line_sp = Pt(7), Pt(3), Pt(1.8), Pt(4), 1.12

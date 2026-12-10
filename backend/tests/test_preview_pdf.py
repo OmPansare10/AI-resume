@@ -15,7 +15,8 @@ class PreviewPdfTests(unittest.TestCase):
             'name': 'Candidate',
             'summary': 'A sample summary',
             'experience': [{'role': 'Developer', 'bullets': [f'Bullet {i}' for i in range(4)]}],
-            'preview_typography': {'body_px': 12, 'bullet_px': 12},
+            'preview_typography': {'body_px': 12, 'bullet_px': 12, 'line_height': 1.45,
+                                   'section_gap_px': 16, 'bullet_gap_px': 3},
         }
         data = render_docx_bytes_from_resume_data(content, single_page=True)
         document = docx.Document(io.BytesIO(data))
@@ -23,6 +24,11 @@ class PreviewPdfTests(unittest.TestCase):
         self.assertTrue(any('Bullet 3' in p.text for p in document.paragraphs))
         summary = next(p for p in document.paragraphs if 'A sample summary' in p.text)
         self.assertEqual(summary.runs[0].font.size.pt, 9)
+        self.assertAlmostEqual(summary.paragraph_format.line_spacing, 1.45, delta=.01)
+        heading = next(p for p in document.paragraphs if p.text == 'SUMMARY')
+        self.assertEqual(heading.paragraph_format.space_before.pt, 12)
+        bullet = next(p for p in document.paragraphs if 'Bullet 3' in p.text)
+        self.assertEqual(bullet.paragraph_format.space_after.pt, 2.25)
 
     def test_download_endpoint_renders_preview(self):
         from fastapi.testclient import TestClient
@@ -49,11 +55,9 @@ class PreviewPdfTests(unittest.TestCase):
             self.assertIn('Contact me', pdf[0].get_text())
             self.assertEqual(pdf[0].get_links()[0]['uri'], 'mailto:test@example.com')
 
-    def test_overflow_is_scaled_to_one_page(self):
+    def test_overflow_is_rejected_instead_of_scaled(self):
         html = '<div class="single-page-resume-paper">' + ''.join(
             f'<p>Line {i}</p>' for i in range(100)
         ) + '</div>'
-        result = asyncio.run(render_preview_pdf(html, '.single-page-resume-paper { box-sizing: border-box; }'))
-        with pymupdf.open(stream=result, filetype='pdf') as pdf:
-            self.assertEqual(len(pdf), 1)
-            self.assertIn('Line 99', pdf[0].get_text())
+        with self.assertRaisesRegex(ValueError, 'exceeds A4'):
+            asyncio.run(render_preview_pdf(html, '.single-page-resume-paper { box-sizing: border-box; }'))
