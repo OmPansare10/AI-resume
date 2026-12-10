@@ -718,6 +718,12 @@ function App() {
     setIsSinglePageDownloading(true);
     triggerSinglePageSaveIndicator("📥 Preparing Single-Page DOCX...");
     try {
+      await document.fonts.ready;
+      const paper = singlePageResumeRef.current;
+      const measure = (selector, property, fallback) => {
+        const element = paper?.querySelector(selector);
+        return element ? parseFloat(getComputedStyle(element)[property]) || fallback : fallback;
+      };
       const response = await fetch(`${API_BASE}/download-single-page-docx`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -725,7 +731,15 @@ function App() {
           tailored_content: {
             ...singlePageResume,
             photo: candidatePhoto,
-            font_family: resumeFont || ""
+            font_family: resumeFont || "",
+            preview_typography: {
+              body_px: measure('.resume-summary-text, .resume-skill-row, .exp-bullets', 'fontSize', 9.8),
+              name_px: measure('.candidate-name', 'fontSize', 19),
+              heading_px: measure('.resume-sec-title', 'fontSize', 11),
+              header_px: measure('.exp-role, .proj-name', 'fontSize', 10.5),
+              bullet_px: measure('.exp-bullets, .proj-bullets', 'fontSize', 9.8),
+              bullet_indent_px: measure('.exp-bullets, .proj-bullets', 'paddingLeft', 15)
+            }
           }
         })
       });
@@ -755,10 +769,38 @@ function App() {
     setIsSinglePageDownloadingPdf(true);
     triggerSinglePageSaveIndicator("📄 Generating Single-Page PDF...");
     try {
+      await document.fonts.ready;
+      const paper = singlePageResumeRef.current;
+      if (!paper) throw new Error("Resume preview is not available");
+      const preview = paper.cloneNode(true);
+      preview.querySelectorAll('button').forEach((button) => button.remove());
+      preview.style.fontFamily = getComputedStyle(paper).fontFamily;
+      // The preview's email is editable text; export it as a clickable link.
+      const email = getNormalizedContact(singlePageResume.contact).email;
+      if (email) {
+        const field = Array.from(preview.querySelectorAll('.contact-field-item'))
+          .find((item) => item.textContent.includes(email));
+        const value = field?.querySelector('.contact-val');
+        if (value) {
+          const link = document.createElement('a');
+          link.href = `mailto:${email}`;
+          link.style.color = 'inherit';
+          link.style.textDecoration = 'none';
+          value.replaceWith(link);
+          link.appendChild(value);
+        }
+      }
+      const previewCss = Array.from(document.styleSheets).map((sheet) => {
+        try { return Array.from(sheet.cssRules, (rule) => rule.cssText).join('\n'); }
+        catch { return ''; }
+      }).join('\n');
+      if (!previewCss) throw new Error('Resume styles could not be loaded');
       const response = await fetch(`${API_BASE}/download-single-page-pdf`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
+          preview_html: preview.outerHTML,
+          preview_css: previewCss,
           tailored_content: {
             ...singlePageResume,
             photo: candidatePhoto,

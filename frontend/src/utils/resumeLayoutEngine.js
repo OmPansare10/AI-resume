@@ -3,8 +3,8 @@
  * -----------------------------------------
  * Measures actual rendered content and dynamically optimizes vertical spacing,
  * section margins, item gaps, bullet line-heights, and typography so that:
- * 1. Unused whitespace at the bottom of the resume is automatically eliminated.
- * 2. Content is gracefully distributed across the available A4 page height (1123px @ 96 DPI).
+ * 1. Short resumes keep their natural whitespace at the bottom of the page.
+ * 2. Dense resumes are compacted against the A4 page height (1123px @ 96 DPI).
  * 3. Priority order strictly followed:
  *    - Normalize section margins and paragraph spacing.
  *    - Optimize line height within readable limits.
@@ -79,6 +79,16 @@ export function computeSinglePageLayout(container, options = {}) {
   
   // Available height inside target A4 page
   const availableDelta = targetHeight - rawHeight;
+
+  // Leave short resumes at their natural spacing; do not stretch them to fill A4.
+  if (availableDelta >= 0) {
+    return {
+      cssVars: {}, isOverflowing: false, overflowPx: 0,
+      measuredHeight: rawHeight, rawHeight,
+      utilizationPct: Math.min(100, Math.round(rawHeight / targetHeight * 100)),
+      fitStatus: 'balanced'
+    };
+  }
 
   let computedVars = {};
   let isOverflowing = false;
@@ -241,7 +251,7 @@ export function computeSinglePageLayout(container, options = {}) {
   const finalHeight = container.scrollHeight;
   container.style.minHeight = prevMinH || "";
   // Safe A4 tolerance for browser subpixel font antialiasing (up to 35px)
-  const finalOverflow = finalHeight > (targetHeight + 35);
+  const finalOverflow = finalHeight > targetHeight;
   const finalUtilization = Math.min(100, Math.round((finalHeight / targetHeight) * 100));
 
   return {

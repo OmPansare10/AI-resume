@@ -61,6 +61,8 @@ class DownloadDocxRequest(BaseModel):
 class DownloadPdfRequest(BaseModel):
     tailored_content: Optional[Dict[str, Any]] = None
     resume_data: Optional[Dict[str, Any]] = None
+    preview_html: Optional[str] = Field(default=None, max_length=5000000)
+    preview_css: Optional[str] = Field(default=None, max_length=5000000)
 
 
 @router.post("/upload")
@@ -409,7 +411,11 @@ async def download_single_page_pdf_endpoint(payload: DownloadPdfRequest):
         raise HTTPException(status_code=400, detail="Single-page resume content is required.")
 
     try:
-        file_bytes = generate_single_page_pdf_bytes(content)
+        if payload.preview_html and payload.preview_css is not None:
+            from services.preview_pdf import render_preview_pdf
+            file_bytes = await render_preview_pdf(payload.preview_html, payload.preview_css)
+        else:
+            file_bytes = generate_single_page_pdf_bytes(content)
         if not file_bytes:
             raise HTTPException(status_code=500, detail="Failed to generate single-page PDF.")
 
