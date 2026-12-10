@@ -770,22 +770,65 @@ function App() {
     if (!singlePageResume) return;
     setIsSinglePageDownloadingPdf(true);
     triggerSinglePageSaveIndicator("📄 Generating Single-Page PDF...");
+    let exportContainer;
+    const previousScroll = { x: window.scrollX, y: window.scrollY };
     try {
+      window.scrollTo(0, 0);
       await document.fonts.ready;
       const paper = singlePageResumeRef.current;
       if (!paper) throw new Error("Resume preview is not available");
+      exportContainer = document.createElement('div');
+      Object.assign(exportContainer.style, {
+        position: 'fixed', left: '-10000px', top: '0', width: '794px',
+        margin: '0', padding: '0', transform: 'none', zoom: '1'
+      });
+      const clone = paper.cloneNode(true);
+      const originals = [paper, ...paper.querySelectorAll('*')];
+      const copies = [clone, ...clone.querySelectorAll('*')];
+      originals.forEach((original, index) => {
+        const style = getComputedStyle(original);
+        const copy = copies[index];
+        copy.style.fontFamily = style.fontFamily;
+        copy.style.fontSize = style.fontSize;
+        copy.style.fontWeight = style.fontWeight;
+        copy.style.fontStyle = style.fontStyle;
+        copy.style.lineHeight = style.lineHeight;
+      });
+      clone.querySelectorAll('button').forEach((button) => button.remove());
+      Object.assign(clone.style, {
+        width: '794px', maxWidth: 'none', minHeight: '1123px', height: 'auto',
+        margin: '0', transform: 'none', zoom: '1', boxShadow: 'none',
+        borderColor: 'transparent', transition: 'none', breakAfter: 'auto',
+        pageBreakAfter: 'auto'
+      });
+      exportContainer.appendChild(clone);
+      document.body.appendChild(exportContainer);
+
+      const sections = [...clone.querySelectorAll('.resume-paper-block')];
+      const textElements = [clone, ...clone.querySelectorAll('*')];
+      for (let step = 0; clone.scrollHeight > 1123 && step < 100; step += 1) {
+        textElements.forEach((element) => {
+          const fontSize = parseFloat(element.style.fontSize);
+          const lineHeight = parseFloat(element.style.lineHeight);
+          if (Number.isFinite(fontSize) && fontSize > 4) {
+            const nextSize = Math.max(4, fontSize - 0.25);
+            element.style.fontSize = `${nextSize}px`;
+            if (Number.isFinite(lineHeight)) element.style.lineHeight = `${lineHeight * nextSize / fontSize}px`;
+          }
+        });
+        sections.forEach((section) => {
+          const gap = parseFloat(getComputedStyle(section).marginBottom);
+          if (Number.isFinite(gap)) section.style.marginBottom = `${Math.max(0, gap - 0.25)}px`;
+        });
+      }
+      if (clone.scrollHeight > 1123) throw new Error('Resume content is too long to fit on one page.');
       const { default: html2canvas } = await import('html2canvas');
-      const canvas = await html2canvas(paper, {
+      const canvas = await html2canvas(clone, {
         scale: 2,
         backgroundColor: '#ffffff',
-        ignoreElements: (element) => element.tagName === 'BUTTON',
-        onclone: (documentClone) => {
-          const clone = documentClone.querySelector('.single-page-resume-paper');
-          if (clone) {
-            clone.style.boxShadow = 'none';
-            clone.style.borderColor = 'transparent';
-          }
-        }
+        scrollX: 0,
+        scrollY: 0,
+        windowWidth: 794
       });
       const response = await fetch(`${API_BASE}/download-single-page-pdf`, {
         method: "POST",
@@ -816,6 +859,8 @@ function App() {
       console.error("Single-page PDF download error:", err);
       triggerSinglePageSaveIndicator("⚠️ PDF download error");
     } finally {
+      exportContainer?.remove();
+      window.scrollTo(previousScroll.x, previousScroll.y);
       setIsSinglePageDownloadingPdf(false);
     }
   };
