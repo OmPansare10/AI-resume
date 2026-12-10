@@ -1,6 +1,5 @@
 import os
 import base64
-import math
 import re
 from pathlib import Path
 from typing import Any, Dict, Optional, List
@@ -425,17 +424,17 @@ async def download_single_page_pdf_endpoint(payload: DownloadPdfRequest):
                 width, height = image.size
                 if image.format != "PNG" or width <= 0 or height <= 0 or width * height > 40000000:
                     raise ValueError("Invalid preview image dimensions")
-                # Keep the preview's scale and split unusually tall content across pages.
+                # Fit the entire preview on one A4 page without changing its proportions.
                 page_width, page_height = pymupdf.paper_size("a4")
-                slice_height = max(1, math.ceil(width * page_height / page_width))
+                scale = min(page_width / width, page_height / height)
+                drawn_width, drawn_height = width * scale, height * scale
+                left = (page_width - drawn_width) / 2
                 with pymupdf.open() as pdf:
-                    for top in range(0, height, slice_height):
-                        crop = image.crop((0, top, width, min(top + slice_height, height)))
-                        buffer = BytesIO()
-                        crop.save(buffer, format="PNG")
-                        page = pdf.new_page(width=page_width, height=page_height)
-                        drawn_height = crop.height * page_width / width
-                        page.insert_image(pymupdf.Rect(0, 0, page_width, drawn_height), stream=buffer.getvalue())
+                    page = pdf.new_page(width=page_width, height=page_height)
+                    page.insert_image(
+                        pymupdf.Rect(left, 0, left + drawn_width, drawn_height),
+                        stream=image_bytes,
+                    )
                     file_bytes = pdf.tobytes()
         else:
             file_bytes = generate_single_page_pdf_bytes(content)
