@@ -682,8 +682,8 @@ def render_docx_bytes_from_resume_data(resume_data: Dict[str, Any], single_page:
     body_font, _, _, _, _ = _resolve_font_spec(str(resume_data.get("font_family") or ""))
 
     # Explicitly configure A4 dimensions (8.27 x 11.69 in) matching preview & PDF proportions
-    margin_y = 0.40 if single_page else 0.52
-    margin_x = 0.53 if single_page else 0.64
+    margin_y = 0.50 if single_page else 0.52
+    margin_x = 0.50 if single_page else 0.64
     printable_w = 8.27 - (2.0 * margin_x)
     for section in doc.sections:
         section.page_width = Inches(8.27)
