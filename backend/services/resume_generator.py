@@ -700,32 +700,22 @@ def render_docx_bytes_from_resume_data(resume_data: Dict[str, Any], single_page:
     COLOR_MUTED = RGBColor(100, 116, 139)    # #64748b
     COLOR_PIPE = RGBColor(148, 163, 184)     # #94a3b8
 
+    exp_count = len([e for e in (resume_data.get("experience") or []) if isinstance(e, dict)])
+    proj_count = len([p for p in (resume_data.get("projects") or []) if isinstance(p, dict)])
     skill_rows = _collect_skill_rows(resume_data.get("skills"))
 
     if single_page:
-        typography = resume_data.get("preview_typography") or {}
-        def css_pt(key, default):
-            try:
-                return min(36, max(3, float(typography.get(key, default)) * 0.75))
-            except (TypeError, ValueError):
-                return default * 0.75
-        def css_gap(key, default):
-            try:
-                return Pt(min(36, max(0, float(typography.get(key, default)) * 0.75)))
-            except (TypeError, ValueError):
-                return Pt(default * 0.75)
-        name_pt = css_pt("name_px", 19)
-        sec_pt = css_pt("heading_px", 11)
-        body_pt = css_pt("body_px", 9.8)
-        hdr_pt = css_pt("header_px", 10.5)
-        bullet_pt = css_pt("bullet_px", 9.8)
-        sec_before, sec_after = css_gap("section_gap_px", 10), Pt(1.5)
-        bullet_after = css_gap("bullet_gap_px", 2)
-        item_before = css_gap("item_gap_px", 3.5)
-        try:
-            line_sp = min(1.5, max(1.16, float(typography.get("line_height", 1.35))))
-        except (TypeError, ValueError):
-            line_sp = 1.35
+        dense = (exp_count >= 3 or len(skill_rows) >= 9 or proj_count >= 3)
+        name_pt = 17.5 if dense else 19.0
+        sec_pt = 9.0 if dense else 10.0
+        body_pt = 7.8 if dense else 8.6
+        hdr_pt = 8.3 if dense else 9.0
+        bullet_pt = 7.7 if dense else 8.4
+        sec_before = Pt(4 if dense else 6)
+        sec_after = Pt(1.5 if dense else 2.5)
+        bullet_after = Pt(0.5 if dense else 1.2)
+        item_before = Pt(1.5 if dense else 3)
+        line_sp = 1.04 if dense else 1.10
     else:
         name_pt, sec_pt, body_pt, hdr_pt, bullet_pt = 20.0, 10.5, 9.5, 10.0, 9.2
         sec_before, sec_after, bullet_after, item_before, line_sp = Pt(7), Pt(3), Pt(1.8), Pt(4), 1.12
@@ -818,9 +808,8 @@ def render_docx_bytes_from_resume_data(resume_data: Dict[str, Any], single_page:
 
     def add_compact_bullet(text: str):
         bp = doc.add_paragraph()
-        bullet_indent = css_pt("bullet_indent_px", 15) if single_page else 12.96
-        bp.paragraph_format.left_indent = Pt(bullet_indent)
-        bp.paragraph_format.first_line_indent = Pt(-min(bullet_indent, 8))
+        bp.paragraph_format.left_indent = Inches(0.18)
+        bp.paragraph_format.first_line_indent = Inches(-0.11)
         bp.paragraph_format.space_before = Pt(0)
         bp.paragraph_format.space_after = bullet_after
         bp.paragraph_format.line_spacing = line_sp
@@ -878,12 +867,14 @@ def render_docx_bytes_from_resume_data(resume_data: Dict[str, Any], single_page:
                 _style_run(hp.add_run(f"\t{dur}"), max(7.4, body_pt - 0.2), bold=True, italic=True, color=COLOR_MUTED)
 
             bullets = [sanitize_bullet_text(b) for b in (job.get("bullets") or []) if sanitize_bullet_text(b)]
+            if single_page:
+                bullets = bullets[:3]
             for b in bullets:
                 add_compact_bullet(b)
 
     # 5. Internships (if passed separately)
     internships = [i for i in (resume_data.get("internships") or []) if isinstance(i, dict)]
-    if internships and not single_page:
+    if internships:
         add_section_heading("INTERNSHIP EXPERIENCE")
         for intern in internships:
             role = str(intern.get("role") or "Intern").strip()
@@ -916,7 +907,7 @@ def render_docx_bytes_from_resume_data(resume_data: Dict[str, Any], single_page:
         for proj in projects:
             pname = str(proj.get("name") or proj.get("title") or "Project").strip()
             tech = str(proj.get("technologies") or proj.get("tools") or "").strip()
-            pmeta = "" if single_page else str(proj.get("duration") or proj.get("link") or "").strip()
+            pmeta = str(proj.get("duration") or proj.get("link") or "").strip()
 
             pp = doc.add_paragraph()
             pp.paragraph_format.space_before = item_before
@@ -935,6 +926,8 @@ def render_docx_bytes_from_resume_data(resume_data: Dict[str, Any], single_page:
                 _style_run(pp.add_run(f"\t{pmeta}"), max(7.4, body_pt - 0.2), italic=True, color=COLOR_MUTED)
 
             bullets = [sanitize_bullet_text(b) for b in (proj.get("bullets") or []) if sanitize_bullet_text(b)]
+            if single_page:
+                bullets = bullets[:3]
             for b in bullets:
                 add_compact_bullet(b)
 

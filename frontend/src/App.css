@@ -4049,9 +4049,8 @@ body {
 .fresher-preview-container {
   display: flex;
   flex-direction: column;
-  align-items: flex-start;
+  align-items: center;
   width: 100%;
-  overflow-x: auto;
 }
 
 .page-verified-pill {
@@ -4122,13 +4121,11 @@ body {
 
 /* A4 Paper Dimensions: standard 794px width x 1123px height at 96 DPI */
 .single-page-resume-paper {
-  width: 210mm;
-  flex: none;
-  max-width: none;
-  min-height: 297mm;
-  margin: 0 auto;
+  width: 100%;
+  max-width: 794px;
+  min-height: 1123px;
   background: #ffffff;
-  border: 0;
+  border: 1px solid #cbd5e1;
   box-shadow: 0 8px 30px rgba(0, 0, 0, 0.08);
   border-radius: 4px;
   box-sizing: border-box;
@@ -4136,6 +4133,7 @@ body {
   color: #334155;
   position: relative;
   padding: var(--page-padding-y, 22px) var(--page-padding-x, 48px);
+  transition: padding 0.15s ease, margin 0.15s ease;
 }
 
 /* Header */
@@ -4173,16 +4171,7 @@ body {
 
 /* Sections */
 .single-page-resume-paper .resume-paper-block {
-  margin-bottom: var(--section-gap, 10px);
-  break-inside: avoid;
-  page-break-inside: avoid;
-}
-
-.single-page-resume-paper .resume-paper-block:last-child { margin-bottom: 0; }
-
-@page { size: A4; margin: 0; }
-@media print {
-  html, body { margin: 0; padding: 0; background: white; }
+  margin-bottom: var(--section-gap, 6px);
 }
 
 .single-page-resume-paper .resume-sec-title {
@@ -4198,9 +4187,9 @@ body {
 }
 
 .single-page-resume-paper .resume-summary-text {
-  font-size: var(--body-font-size, 10.5px);
+  font-size: var(--body-font-size, 10px);
   color: #334155;
-  line-height: var(--body-line-height, 1.35);
+  line-height: var(--body-line-height, 1.32);
   margin: 0 0 var(--item-gap, 3.5px);
   text-align: justify;
 }

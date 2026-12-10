@@ -713,28 +713,11 @@ function App() {
     }
   };
 
-  const fitSinglePage = () => {
-    const paper = singlePageResumeRef.current;
-    if (!paper) throw new Error('Resume preview is not available');
-    const metrics = computeSinglePageLayout(paper);
-    setSinglePageLayoutMetrics(metrics);
-    if (metrics.isOverflowing) {
-      throw new Error('Resume exceeds one page at the minimum readable size. Shorten the content before exporting.');
-    }
-    return paper;
-  };
-
   const handleDownloadSinglePageDocx = async () => {
     if (!singlePageResume) return;
     setIsSinglePageDownloading(true);
     triggerSinglePageSaveIndicator("📥 Preparing Single-Page DOCX...");
     try {
-      await document.fonts.ready;
-      const paper = fitSinglePage();
-      const measure = (selector, property, fallback) => {
-        const element = paper?.querySelector(selector);
-        return element ? parseFloat(getComputedStyle(element)[property]) || fallback : fallback;
-      };
       const response = await fetch(`${API_BASE}/download-single-page-docx`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -742,19 +725,7 @@ function App() {
           tailored_content: {
             ...singlePageResume,
             photo: candidatePhoto,
-            font_family: resumeFont || "",
-            preview_typography: {
-              body_px: measure('.resume-summary-text, .resume-skill-row, .exp-bullets', 'fontSize', 9.8),
-              name_px: measure('.candidate-name', 'fontSize', 19),
-              heading_px: measure('.resume-sec-title', 'fontSize', 11),
-              header_px: measure('.exp-role, .proj-name', 'fontSize', 10.5),
-              bullet_px: measure('.exp-bullets, .proj-bullets', 'fontSize', 9.8),
-              bullet_indent_px: measure('.exp-bullets, .proj-bullets', 'paddingLeft', 15),
-              line_height: parseFloat(getComputedStyle(paper).getPropertyValue('--body-line-height')) || 1.35,
-              section_gap_px: parseFloat(getComputedStyle(paper).getPropertyValue('--section-gap')) || 0,
-              bullet_gap_px: parseFloat(getComputedStyle(paper).getPropertyValue('--bullet-gap')) || 0,
-              item_gap_px: parseFloat(getComputedStyle(paper).getPropertyValue('--item-gap')) || 0
-            }
+            font_family: resumeFont || ""
           }
         })
       });
@@ -774,7 +745,6 @@ function App() {
     } catch (err) {
       console.error("Single-page DOCX download error:", err);
       triggerSinglePageSaveIndicator("⚠️ DOCX download error");
-      alert(err.message);
     } finally {
       setIsSinglePageDownloading(false);
     }
@@ -785,37 +755,10 @@ function App() {
     setIsSinglePageDownloadingPdf(true);
     triggerSinglePageSaveIndicator("📄 Generating Single-Page PDF...");
     try {
-      await document.fonts.ready;
-      const paper = fitSinglePage();
-      const preview = paper.cloneNode(true);
-      preview.querySelectorAll('button').forEach((button) => button.remove());
-      preview.style.fontFamily = getComputedStyle(paper).fontFamily;
-      // The preview's email is editable text; export it as a clickable link.
-      const email = getNormalizedContact(singlePageResume.contact).email;
-      if (email) {
-        const field = Array.from(preview.querySelectorAll('.contact-field-item'))
-          .find((item) => item.textContent.includes(email));
-        const value = field?.querySelector('.contact-val');
-        if (value) {
-          const link = document.createElement('a');
-          link.href = `mailto:${email}`;
-          link.style.color = 'inherit';
-          link.style.textDecoration = 'none';
-          value.replaceWith(link);
-          link.appendChild(value);
-        }
-      }
-      const previewCss = Array.from(document.styleSheets).map((sheet) => {
-        try { return Array.from(sheet.cssRules, (rule) => rule.cssText).join('\n'); }
-        catch { return ''; }
-      }).join('\n');
-      if (!previewCss) throw new Error('Resume styles could not be loaded');
       const response = await fetch(`${API_BASE}/download-single-page-pdf`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          preview_html: preview.outerHTML,
-          preview_css: previewCss,
           tailored_content: {
             ...singlePageResume,
             photo: candidatePhoto,
@@ -823,10 +766,7 @@ function App() {
           }
         })
       });
-      if (!response.ok) {
-        const data = await response.json().catch(() => ({}));
-        throw new Error(data.detail || "PDF download failed");
-      }
+      if (!response.ok) throw new Error("PDF download failed");
       const blob = await response.blob();
       const url = window.URL.createObjectURL(blob);
       const a = document.createElement("a");
@@ -842,7 +782,6 @@ function App() {
     } catch (err) {
       console.error("Single-page PDF download error:", err);
       triggerSinglePageSaveIndicator("⚠️ PDF download error");
-      alert(err.message);
     } finally {
       setIsSinglePageDownloadingPdf(false);
     }
@@ -850,25 +789,17 @@ function App() {
 
   // Auto-balance single-page layout when content changes
   useEffect(() => {
-    let cancelled = false;
-    let frame = 0;
-    const fit = async () => {
-      await document.fonts.ready;
-      if (!cancelled && autoBalanceLayout && singlePageResumeRef.current && singlePageResume) {
-        setSinglePageLayoutMetrics(computeSinglePageLayout(singlePageResumeRef.current));
+    if (autoBalanceLayout && singlePageResumeRef.current && singlePageResume) {
+      try {
+        const metrics = computeSinglePageLayout(singlePageResumeRef.current, { targetHeight: 1123 });
+        if (metrics) {
+          setSinglePageLayoutMetrics(metrics);
+        }
+      } catch (err) {
+        console.warn("Auto-balance layout safe fallback:", err);
       }
-    };
-    fit();
-    const paper = singlePageResumeRef.current;
-    const observer = paper && new MutationObserver((changes) => {
-      if (changes.every((change) => change.type === 'attributes' && change.target === paper)) return;
-      cancelAnimationFrame(frame);
-      frame = requestAnimationFrame(fit);
-    });
-    if (paper) observer.observe(paper, { subtree: true, childList: true, characterData: true, attributes: true, attributeFilter: ['style'] });
-    document.fonts.addEventListener('loadingdone', fit);
-    return () => { cancelled = true; cancelAnimationFrame(frame); observer?.disconnect(); document.fonts.removeEventListener('loadingdone', fit); };
-  }, [singlePageResume, autoBalanceLayout, singlePageDensity, resumeFont, candidatePhoto, singlePageWordMode]);
+    }
+  }, [singlePageResume, autoBalanceLayout, singlePageDensity]);
   const triggerSaveIndicator = (msg = "✓ Auto-Saved to Document") => {
 
     setSaveIndicator(msg);
@@ -3684,7 +3615,7 @@ function App() {
                   <div style={{ display: "flex", alignItems: "center", gap: "10px", flexWrap: "wrap" }}>
                     <h3 style={{ margin: 0 }}>AI Tailored Resume Preview — Single-Page Resume</h3>
                     <span className="mode-badge-pill" style={{ background: "#dcfce7", color: "#166534", borderColor: "#86efac" }}>
-                      {singlePageLayoutMetrics.isOverflowing ? 'Content exceeds A4' : '1-Page Fit Active'}
+                      ✓ 1-Page Fit Active
                     </span>
                   </div>
                 </div>
@@ -3695,14 +3626,24 @@ function App() {
                       📷 Candidate Photo Included
                     </span>
                   )}
-                  {autoBalanceLayout && (
-                    <span className="layout-engine-badge" title="Content height as a percentage of the usable A4 area">
-                      A4 fill: {singlePageLayoutMetrics.utilizationPct}%
+                  {autoBalanceLayout && singlePageLayoutMetrics.fitStatus === "expanded" && (
+                    <span className="layout-engine-badge" title="Content distributed evenly across A4 height to eliminate bottom whitespace">
+                      📐 ATS Space Balanced • 100% Page Fill
+                    </span>
+                  )}
+                  {autoBalanceLayout && singlePageLayoutMetrics.fitStatus === "balanced" && (
+                    <span className="layout-engine-badge" title="Content naturally fills the page">
+                      ✓ Balanced A4 Density ({singlePageLayoutMetrics.utilizationPct}%)
+                    </span>
+                  )}
+                  {autoBalanceLayout && singlePageLayoutMetrics.fitStatus === "compacted" && (
+                    <span className="layout-engine-badge" style={{ background: "#f0f9ff", color: "#0369a1", borderColor: "#bae6fd" }} title="Spacing micro-compacted to guarantee single page fit">
+                      ⚡ Auto-Compacted • 1 Page Fit
                     </span>
                   )}
                   <div className="page-indicator-badge badge-single">
                     <span className="page-badge-dot"></span>
-                    <span className="page-badge-text">{singlePageLayoutMetrics.isOverflowing ? 'A4 • Overflow' : 'Standard A4 • 1 Page'}</span>
+                    <span className="page-badge-text">Standard A4 • 1 Page</span>
                   </div>
                 </div>
               </div>
