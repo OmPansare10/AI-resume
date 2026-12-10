@@ -1,4 +1,6 @@
 import os
+import base64
+import math
 import re
 from pathlib import Path
 from typing import Any, Dict, Optional, List
@@ -59,6 +61,7 @@ class DownloadDocxRequest(BaseModel):
 
 
 class DownloadPdfRequest(BaseModel):
+    preview_image: Optional[str] = Field(default=None, max_length=15000000)
     tailored_content: Optional[Dict[str, Any]] = None
     resume_data: Optional[Dict[str, Any]] = None
 
@@ -409,7 +412,33 @@ async def download_single_page_pdf_endpoint(payload: DownloadPdfRequest):
         raise HTTPException(status_code=400, detail="Single-page resume content is required.")
 
     try:
-        file_bytes = generate_single_page_pdf_bytes(content)
+        if payload.preview_image:
+            import pymupdf
+            from PIL import Image
+            from io import BytesIO
+
+            prefix = "data:image/png;base64,"
+            if not payload.preview_image.startswith(prefix):
+                raise ValueError("Invalid preview image")
+            image_bytes = base64.b64decode(payload.preview_image[len(prefix):], validate=True)
+            with Image.open(BytesIO(image_bytes)) as image:
+                width, height = image.size
+                if image.format != "PNG" or width <= 0 or height <= 0 or width * height > 40000000:
+                    raise ValueError("Invalid preview image dimensions")
+                # Keep the preview's scale and split unusually tall content across pages.
+                page_width, page_height = pymupdf.paper_size("a4")
+                slice_height = max(1, math.ceil(width * page_height / page_width))
+                with pymupdf.open() as pdf:
+                    for top in range(0, height, slice_height):
+                        crop = image.crop((0, top, width, min(top + slice_height, height)))
+                        buffer = BytesIO()
+                        crop.save(buffer, format="PNG")
+                        page = pdf.new_page(width=page_width, height=page_height)
+                        drawn_height = crop.height * page_width / width
+                        page.insert_image(pymupdf.Rect(0, 0, page_width, drawn_height), stream=buffer.getvalue())
+                    file_bytes = pdf.tobytes()
+        else:
+            file_bytes = generate_single_page_pdf_bytes(content)
         if not file_bytes:
             raise HTTPException(status_code=500, detail="Failed to generate single-page PDF.")
 

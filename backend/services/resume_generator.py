@@ -501,7 +501,7 @@ ul.bullets li {{
                 title_html += f'<span class="exp-loc"> &bull; {loc}</span>'
 
             bullets = [sanitize_bullet_text(b) for b in (job.get("bullets") or []) if sanitize_bullet_text(b)]
-            if single_page:
+            if single_page and not resume_data.get("preview_typography"):
                 bullets = bullets[:3]
             bullets_html = "".join(f"<li>{esc(b)}</li>" for b in bullets)
             ul_block = f'<ul class="bullets">{bullets_html}</ul>' if bullets_html else ""
@@ -553,7 +553,7 @@ ul.bullets li {{
                 hdr_html = f'<div style="margin: 2pt 0 1.2pt 0;">{left_html}</div>'
 
             bullets = [sanitize_bullet_text(b) for b in (proj.get("bullets") or []) if sanitize_bullet_text(b)]
-            if single_page:
+            if single_page and not resume_data.get("preview_typography"):
                 bullets = bullets[:3]
             bullets_html = "".join(f"<li>{esc(b)}</li>" for b in bullets)
             ul_block = f'<ul class="bullets">{bullets_html}</ul>' if bullets_html else ""
@@ -716,6 +716,23 @@ def render_docx_bytes_from_resume_data(resume_data: Dict[str, Any], single_page:
         bullet_after = Pt(0.5 if dense else 1.2)
         item_before = Pt(1.5 if dense else 3)
         line_sp = 1.04 if dense else 1.10
+        typography = resume_data.get("preview_typography") or {}
+        if typography:
+            def preview_pt(key, fallback):
+                try:
+                    return max(3, min(36, float(typography.get(key, fallback / 0.75)) * 0.75))
+                except (TypeError, ValueError):
+                    return fallback
+            name_pt = preview_pt("name_px", name_pt)
+            sec_pt = preview_pt("heading_px", sec_pt)
+            body_pt = preview_pt("body_px", body_pt)
+            hdr_pt = preview_pt("header_px", hdr_pt)
+            bullet_pt = preview_pt("bullet_px", bullet_pt)
+            sec_before = Pt(preview_pt("section_gap_px", 4))
+            try:
+                line_sp = max(1, min(2, float(typography.get("line_height", line_sp))))
+            except (TypeError, ValueError):
+                pass
     else:
         name_pt, sec_pt, body_pt, hdr_pt, bullet_pt = 20.0, 10.5, 9.5, 10.0, 9.2
         sec_before, sec_after, bullet_after, item_before, line_sp = Pt(7), Pt(3), Pt(1.8), Pt(4), 1.12
@@ -867,14 +884,14 @@ def render_docx_bytes_from_resume_data(resume_data: Dict[str, Any], single_page:
                 _style_run(hp.add_run(f"\t{dur}"), max(7.4, body_pt - 0.2), bold=True, italic=True, color=COLOR_MUTED)
 
             bullets = [sanitize_bullet_text(b) for b in (job.get("bullets") or []) if sanitize_bullet_text(b)]
-            if single_page:
+            if single_page and not resume_data.get("preview_typography"):
                 bullets = bullets[:3]
             for b in bullets:
                 add_compact_bullet(b)
 
     # 5. Internships (if passed separately)
     internships = [i for i in (resume_data.get("internships") or []) if isinstance(i, dict)]
-    if internships:
+    if internships and not (single_page and resume_data.get("preview_typography")):
         add_section_heading("INTERNSHIP EXPERIENCE")
         for intern in internships:
             role = str(intern.get("role") or "Intern").strip()
@@ -907,7 +924,7 @@ def render_docx_bytes_from_resume_data(resume_data: Dict[str, Any], single_page:
         for proj in projects:
             pname = str(proj.get("name") or proj.get("title") or "Project").strip()
             tech = str(proj.get("technologies") or proj.get("tools") or "").strip()
-            pmeta = str(proj.get("duration") or proj.get("link") or "").strip()
+            pmeta = "" if single_page and resume_data.get("preview_typography") else str(proj.get("duration") or proj.get("link") or "").strip()
 
             pp = doc.add_paragraph()
             pp.paragraph_format.space_before = item_before
@@ -926,7 +943,7 @@ def render_docx_bytes_from_resume_data(resume_data: Dict[str, Any], single_page:
                 _style_run(pp.add_run(f"\t{pmeta}"), max(7.4, body_pt - 0.2), italic=True, color=COLOR_MUTED)
 
             bullets = [sanitize_bullet_text(b) for b in (proj.get("bullets") or []) if sanitize_bullet_text(b)]
-            if single_page:
+            if single_page and not resume_data.get("preview_typography"):
                 bullets = bullets[:3]
             for b in bullets:
                 add_compact_bullet(b)

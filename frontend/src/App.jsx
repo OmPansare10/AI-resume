@@ -718,6 +718,13 @@ function App() {
     setIsSinglePageDownloading(true);
     triggerSinglePageSaveIndicator("📥 Preparing Single-Page DOCX...");
     try {
+      await document.fonts.ready;
+      const paper = singlePageResumeRef.current;
+      if (!paper) throw new Error("Resume preview is not available");
+      const measure = (selector, property, fallback) => {
+        const element = paper.querySelector(selector);
+        return element ? parseFloat(getComputedStyle(element)[property]) || fallback : fallback;
+      };
       const response = await fetch(`${API_BASE}/download-single-page-docx`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -725,7 +732,16 @@ function App() {
           tailored_content: {
             ...singlePageResume,
             photo: candidatePhoto,
-            font_family: resumeFont || ""
+            font_family: resumeFont || "",
+            preview_typography: {
+              body_px: measure('.resume-summary-text, .resume-skill-row, .exp-bullets', 'fontSize', 9.8),
+              name_px: measure('.candidate-name', 'fontSize', 19),
+              heading_px: measure('.resume-sec-title', 'fontSize', 11),
+              header_px: measure('.exp-role, .proj-name', 'fontSize', 10.5),
+              bullet_px: measure('.exp-bullets, .proj-bullets', 'fontSize', 9.8),
+              line_height: parseFloat(getComputedStyle(paper).getPropertyValue('--body-line-height')) || 1.28,
+              section_gap_px: parseFloat(getComputedStyle(paper).getPropertyValue('--section-gap')) || 5
+            }
           }
         })
       });
@@ -755,10 +771,27 @@ function App() {
     setIsSinglePageDownloadingPdf(true);
     triggerSinglePageSaveIndicator("📄 Generating Single-Page PDF...");
     try {
+      await document.fonts.ready;
+      const paper = singlePageResumeRef.current;
+      if (!paper) throw new Error("Resume preview is not available");
+      const { default: html2canvas } = await import('html2canvas');
+      const canvas = await html2canvas(paper, {
+        scale: 2,
+        backgroundColor: '#ffffff',
+        ignoreElements: (element) => element.tagName === 'BUTTON',
+        onclone: (documentClone) => {
+          const clone = documentClone.querySelector('.single-page-resume-paper');
+          if (clone) {
+            clone.style.boxShadow = 'none';
+            clone.style.borderColor = 'transparent';
+          }
+        }
+      });
       const response = await fetch(`${API_BASE}/download-single-page-pdf`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
+          preview_image: canvas.toDataURL('image/png'),
           tailored_content: {
             ...singlePageResume,
             photo: candidatePhoto,
