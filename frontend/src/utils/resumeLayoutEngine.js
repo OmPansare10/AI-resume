@@ -230,6 +230,18 @@ export function computeSinglePageLayout(container, options = {}) {
     }
   }
 
+  const fontSizeDelta = Number(options.fontSizeDelta) || 0;
+  if (fontSizeDelta !== 0) {
+    const shiftPx = (val, minPx) => {
+      const num = parseFloat(val);
+      if (!Number.isFinite(num)) return val;
+      return `${Math.max(minPx, Math.round((num + fontSizeDelta) * 10) / 10)}px`;
+    };
+    computedVars["--body-font-size"] = shiftPx(computedVars["--body-font-size"], 7.5);
+    computedVars["--heading-font-size"] = shiftPx(computedVars["--heading-font-size"], 8.5);
+    computedVars["--name-font-size"] = shiftPx(computedVars["--name-font-size"], 13);
+  }
+
   // Apply the computed CSS custom properties to the container
   Object.entries(computedVars).forEach(([key, val]) => {
     container.style.setProperty(key, val);

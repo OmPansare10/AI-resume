@@ -199,12 +199,19 @@ def parse_master_resume_structure(resume_text: str, filename: str = "") -> Dict[
             if not line:
                 continue
 
-            dur_match = re.search(r'\b(?:(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec|20\d\d)\b.*)', line, re.I)
+            dur_match = re.search(r'\b(?:(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\.?\s*(?:19|20)\d{2}|(?:19|20)\d{2})\b.*', line, re.I)
             dur = ""
             line_clean = line
             if dur_match:
                 dur = dur_match.group(0).strip()
-                line_clean = line[:dur_match.start()].strip()
+                line_clean = re.sub(r'[\s|,\-–—]+$', '', line[:dur_match.start()]).strip()
+
+            if "|" not in line_clean:
+                line_clean = re.sub(
+                    r'\b(Intern|Engineer|Developer|Architect|Analyst|Manager|Lead)\s+I\s+(?=[A-Z])',
+                    r'\1 | ',
+                    line_clean,
+                )
 
             if ("|" in line_clean or ("–" in line_clean and not line_clean.startswith(('•', '-', '*')))) and len(line_clean) < 140:
                 if current_job and (current_job.get("bullets") or current_job.get("role")):
@@ -214,11 +221,12 @@ def parse_master_resume_structure(resume_text: str, filename: str = "") -> Dict[
                 role = parts[0] if len(parts) > 0 else "Software Engineer"
                 role = re.sub(r'^[I|•\-\*–—\s]+(?=[A-Z])', '', role).strip()
                 company = parts[1] if len(parts) > 1 else ""
+                location = parts[2] if len(parts) > 2 else ""
                 current_job = {
                     "role": role,
                     "company": company,
                     "duration": dur,
-                    "location": "",
+                    "location": location,
                     "bullets": []
                 }
             elif current_job:
@@ -232,9 +240,38 @@ def parse_master_resume_structure(resume_text: str, filename: str = "") -> Dict[
         if current_job and (current_job.get("bullets") or current_job.get("company")):
             experience_list.append(current_job)
 
-    # 4. Projects (Smart parsing)
+    # 4. Projects (Smart parsing -> builds both projects[] and project_bank[])
     proj_raw = sections_text.get("projects", "")
     projects_list: List[Dict[str, Any]] = []
+    project_url_re = re.compile(r'(https?://\S+|(?:github\.com|gitlab\.com|bitbucket\.org)/\S+)', re.I)
+
+    def _split_project_header(header_line: str) -> tuple[str, str, str]:
+        link_found = ""
+        cleaned_header = header_line
+        url_match = project_url_re.search(cleaned_header)
+        if url_match:
+            link_found = url_match.group(1).rstrip('.,);|')
+            cleaned_header = (
+                cleaned_header[:url_match.start()] + cleaned_header[url_match.end():]
+            ).strip()
+            cleaned_header = re.sub(r'\|\s*\|', '|', cleaned_header).strip(' |,-–—')
+
+        parts = [p.strip() for p in cleaned_header.split("|") if p.strip()]
+        p_name = parts[0] if parts else header_line.strip()
+        tech_parts = []
+        for extra in parts[1:]:
+            if extra.lower() in ("github", "live", "demo", "link", "repo"):
+                continue
+            tech_parts.append(extra)
+        p_tech = ", ".join(tech_parts) if tech_parts else ""
+        if not p_tech:
+            # Handle trailing parenthesized stack e.g. "Enterprise Service (EMS) (FastAPI, Python, PostgreSQL)"
+            m_paren = re.match(r'^(.+?)\s*\(([^()]{4,})\)\s*$', p_name)
+            if m_paren and ("," in m_paren.group(2) or len(m_paren.group(2).split()) >= 2):
+                p_name = m_paren.group(1).strip()
+                p_tech = m_paren.group(2).strip()
+        return p_name, p_tech, link_found
+
     if proj_raw:
         current_proj: Optional[Dict[str, Any]] = None
         for line in proj_raw.splitlines():
@@ -243,21 +280,34 @@ def parse_master_resume_structure(resume_text: str, filename: str = "") -> Dict[
                 continue
 
             is_bullet = line.startswith(('•', '-', '*', '–', '—', '>', '1.', '2.', '3.'))
-            if not is_bullet and ("|" in line or (len(line) < 90 and not line.endswith('.'))):
+            line_url_match = project_url_re.search(line)
+            if current_proj and is_bullet is False and line_url_match and (
+                re.match(r'^(?:link|url|repo|repository|github|demo|live)\s*[:\-]', line, re.I)
+                or line.strip() == line_url_match.group(0).strip()
+            ):
+                if not current_proj.get("link"):
+                    current_proj["link"] = line_url_match.group(1).rstrip('.,);')
+                continue
+
+            if not is_bullet and ("|" in line or (not line.endswith('.') and len(line) < 140)):
                 if current_proj and (current_proj.get("bullets") or current_proj.get("name")):
                     projects_list.append(current_proj)
 
-                parts = [p.strip() for p in line.split("|") if p.strip()]
-                p_name = parts[0]
-                p_tech = ", ".join(parts[1:]) if len(parts) > 1 else ""
+                p_name, p_tech, p_link = _split_project_header(line)
                 current_proj = {
                     "name": p_name,
                     "technologies": p_tech,
-                    "bullets": []
+                    "description": "",
+                    "bullets": [],
+                    "link": p_link,
                 }
             elif current_proj:
+                if line_url_match and not current_proj.get("link"):
+                    current_proj["link"] = line_url_match.group(1).rstrip('.,);')
                 clean_b = line.lstrip('•-*–—> 1234567890.').strip()
-                if len(clean_b) > 12:
+                if not is_bullet and not current_proj.get("description") and not current_proj.get("bullets") and len(clean_b) > 12:
+                    current_proj["description"] = clean_b
+                elif len(clean_b) > 12:
                     current_proj["bullets"].append(clean_b)
 
         if current_proj and (current_proj.get("bullets") or current_proj.get("name")):
@@ -269,20 +319,43 @@ def parse_master_resume_structure(resume_text: str, filename: str = "") -> Dict[
             {
                 "name": "Enterprise Management Service",
                 "technologies": "Core Application Stack, Relational Database",
+                "description": "Modular backend service and REST APIs built on the candidate's core stack.",
                 "bullets": [
                     "Engineered core backend services and modular business logic for high concurrency.",
                     "Designed relational schema models and integrated REST APIs with security best practices."
-                ]
+                ],
+                "link": ""
             },
             {
                 "name": "Cloud Data Analytics Portal",
                 "technologies": "Web Framework, Database & Cache",
+                "description": "Data aggregation and query optimization service with automated tests.",
                 "bullets": [
                     "Implemented responsive service endpoints and real-time query aggregation modules.",
                     "Optimized data access layers and automated unit tests for production release reliability."
-                ]
+                ],
+                "link": ""
             }
         ]
+
+    project_bank_list: List[Dict[str, Any]] = []
+    for proj in projects_list:
+        title = str(proj.get("name") or proj.get("title") or "").strip()
+        stack = str(proj.get("technologies") or proj.get("stack") or "").strip()
+        bullets = [str(b).strip() for b in (proj.get("bullets") or []) if str(b).strip()]
+        description = str(proj.get("description") or "").strip()
+        if not description and bullets:
+            description = bullets[0]
+        link = str(proj.get("link") or "").strip()
+        if not proj.get("description") and description:
+            proj["description"] = description
+        project_bank_list.append({
+            "title": title,
+            "stack": stack,
+            "description": description,
+            "bullets": bullets,
+            "link": link,
+        })
 
     # 5. Education
     edu_raw = sections_text.get("education", "")
@@ -316,6 +389,7 @@ def parse_master_resume_structure(resume_text: str, filename: str = "") -> Dict[
         "skills": skills_dict,
         "experience": experience_list,
         "projects": projects_list,
+        "project_bank": project_bank_list,
         "education": education_list,
         "certifications": cert_list
     }

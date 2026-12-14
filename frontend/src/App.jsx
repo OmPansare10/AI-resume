@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef } from "react";
+import { useState, useEffect, useRef, useReducer, useCallback } from "react";
 
 import "./App.css";
 import { computeSinglePageLayout, computeMultiPageLayout, formatEducationItem, cleanBulletText } from "./utils/resumeLayoutEngine";
@@ -142,6 +142,194 @@ const SINGLE_PAGE_QUICK_PROMPTS = [
   "Add AWS Solutions Architect certification"
 ];
 
+const formatContactUrlDisplay = (rawUrl) => {
+  if (!rawUrl) return "";
+  return String(rawUrl)
+    .trim()
+    .replace(/^https?:\/\/(?:www\.)?/i, "")
+    .replace(/\/+$/, "");
+};
+
+const buildAtsFilename = (resumeObj, analysisObj, ext) => {
+  const rawName = String(resumeObj?.name || "Candidate Resume").trim();
+  const nameTokens = rawName
+    .split(/\s+/)
+    .map((t) => t.replace(/[^A-Za-z0-9]/g, ""))
+    .filter(Boolean)
+    .map((t) => t.charAt(0).toUpperCase() + t.slice(1).toLowerCase());
+  const nameSlug =
+    nameTokens.length >= 2
+      ? `${nameTokens[0]}_${nameTokens[nameTokens.length - 1]}`
+      : nameTokens[0] || "Candidate";
+
+  const rawRole = String(
+    resumeObj?.job_title ||
+      resumeObj?.target_role ||
+      analysisObj?.job_title ||
+      resumeObj?.tailoring_metadata?.target_role ||
+      resumeObj?.experience?.[0]?.role ||
+      "Resume"
+  ).trim();
+  const roleTokens = rawRole
+    .split(/\s+/)
+    .map((t) => t.replace(/[^A-Za-z0-9]/g, ""))
+    .filter(Boolean)
+    .slice(0, 5)
+    .map((t) => t.charAt(0).toUpperCase() + t.slice(1).toLowerCase());
+  const roleSlug = roleTokens.join("_") || "Resume";
+  return `${nameSlug}_${roleSlug}.${ext}`;
+};
+
+const MAX_RESUME_HISTORY = 30;
+
+const CORE_RESUME_SECTIONS = [
+  "name",
+  "contact",
+  "summary",
+  "skills",
+  "experience",
+  "projects",
+  "education",
+  "certifications"
+];
+
+function validateResumeSections(currentResume, nextResume) {
+  if (!nextResume || typeof nextResume !== "object" || Array.isArray(nextResume)) {
+    return "Invalid resume JSON object returned by AI.";
+  }
+  if (!currentResume || typeof currentResume !== "object") {
+    return null;
+  }
+  for (const sec of CORE_RESUME_SECTIONS) {
+    if (currentResume[sec] === undefined || currentResume[sec] === null) continue;
+    if (nextResume[sec] === undefined || nextResume[sec] === null) {
+      return `Missing resume section: ${sec}`;
+    }
+    const val = nextResume[sec];
+    if (sec === "name" && (typeof val !== "string" || (String(currentResume[sec]).trim() && !val.trim()))) {
+      return "Resume name cannot be empty.";
+    }
+    if (sec === "summary" && typeof val !== "string") {
+      return "Resume summary must be text.";
+    }
+    if (sec === "contact" && (typeof val !== "object" || Array.isArray(val))) {
+      return "Resume contact must be an object.";
+    }
+    if (sec === "skills" && typeof val !== "object") {
+      return "Resume skills must be an object or list.";
+    }
+    if ((sec === "experience" || sec === "projects" || sec === "education" || sec === "certifications") && !Array.isArray(val)) {
+      return `Resume section '${sec}' must be a list.`;
+    }
+  }
+  return null;
+}
+
+function parseExplicitLockOverrides(userInstruction = "") {
+  const text = String(userInstruction || "").trim();
+  if (!text) {
+    return { company: false, role: false, dates: false, location: false };
+  }
+  const action = "(?:change|update|edit|rename|replace|modify|set|correct|fix|switch|override)";
+  return {
+    company: new RegExp(`\\b${action}\\b[^.\\n]{0,45}\\b(?:company|employer|organization)\\b|\\b(?:company|employer)\\s*(?:name\\s*)?(?:to|as|=|:)\\b`, "i").test(text),
+    role: new RegExp(`\\b${action}\\b[^.\\n]{0,45}\\b(?:job\\s*title|role|title|designation|position)\\b|\\b(?:job\\s*title|role|title)\\s*(?:to|as|=|:)\\b`, "i").test(text),
+    dates: new RegExp(`\\b${action}\\b[^.\\n]{0,45}\\b(?:dates?|duration|timeline|start\\s*date|end\\s*date|period)\\b|\\b(?:dates?|duration)\\s*(?:to|as|=|:)\\b`, "i").test(text),
+    location: new RegExp(`\\b${action}\\b[^.\\n]{0,45}\\b(?:location|city)\\b|\\b(?:location|city)\\s*(?:to|as|=|:)\\b`, "i").test(text),
+  };
+}
+
+function enforceLocks(nextResume, masterResumeOrLocks, userInstruction = "") {
+  if (!nextResume || typeof nextResume !== "object") return nextResume;
+
+  const masterExp = Array.isArray(masterResumeOrLocks?.experience)
+    ? masterResumeOrLocks.experience
+    : Array.isArray(masterResumeOrLocks)
+    ? masterResumeOrLocks
+    : Array.isArray(nextResume.locked_fields)
+    ? nextResume.locked_fields
+    : [];
+
+  if (masterExp.length === 0 || !Array.isArray(nextResume.experience)) {
+    return nextResume;
+  }
+
+  const overrides = parseExplicitLockOverrides(userInstruction);
+  const normalizeStr = (v) => String(v || "").trim().toLowerCase();
+
+  const lockedExperience = nextResume.experience.map((item, idx) => {
+    if (!item || typeof item !== "object") return item;
+    const itemComp = normalizeStr(item.company);
+    const itemRole = normalizeStr(item.role || item.title);
+    const matched =
+      masterExp.find((m) => m?.company && normalizeStr(m.company) === itemComp) ||
+      masterExp.find((m) => (m?.role || m?.title) && normalizeStr(m.role || m.title) === itemRole) ||
+      masterExp[idx];
+    if (!matched) return item;
+
+    const lockedComp = !overrides.company && matched.company ? matched.company : item.company;
+    const lockedRole = !overrides.role && (matched.role || matched.title) ? (matched.role || matched.title) : (item.role || item.title || "");
+    const lockedDates = !overrides.dates && (matched.dates || matched.duration) ? (matched.dates || matched.duration) : (item.duration || item.dates || "");
+    const lockedLocation = !overrides.location && matched.location ? matched.location : (item.location || "");
+
+    return {
+      ...item,
+      company: lockedComp,
+      role: lockedRole,
+      ...(item.title !== undefined ? { title: lockedRole } : {}),
+      duration: lockedDates,
+      ...(item.dates !== undefined ? { dates: lockedDates } : {}),
+      location: lockedLocation
+    };
+  });
+
+  return {
+    ...nextResume,
+    experience: lockedExperience,
+    ...(masterResumeOrLocks?.locked_fields
+      ? { locked_fields: masterResumeOrLocks.locked_fields }
+      : {})
+  };
+}
+
+function resumeHistoryReducer(state, action) {
+  switch (action.type) {
+    case "INIT":
+      return { past: [], present: action.payload || null, future: [] };
+    case "COMMIT": {
+      const next =
+        typeof action.payload === "function"
+          ? action.payload(state.present)
+          : action.payload;
+      if (!next || next === state.present) return state;
+      const nextPast = state.present
+        ? [...state.past.slice(-(MAX_RESUME_HISTORY - 1)), state.present]
+        : state.past;
+      return { past: nextPast, present: next, future: [] };
+    }
+    case "UNDO": {
+      if (state.past.length === 0) return state;
+      const previous = state.past[state.past.length - 1];
+      const nextPast = state.past.slice(0, -1);
+      const nextFuture = state.present
+        ? [state.present, ...state.future.slice(0, MAX_RESUME_HISTORY - 1)]
+        : state.future;
+      return { past: nextPast, present: previous, future: nextFuture };
+    }
+    case "REDO": {
+      if (state.future.length === 0) return state;
+      const next = state.future[0];
+      const nextFuture = state.future.slice(1);
+      const nextPast = state.present
+        ? [...state.past.slice(-(MAX_RESUME_HISTORY - 1)), state.present]
+        : state.past;
+      return { past: nextPast, present: next, future: nextFuture };
+    }
+    default:
+      return state;
+  }
+}
+
 function App() {
 
   // Input states
@@ -153,6 +341,7 @@ function App() {
 
   // Candidate & project photos state (supports multiple photos, upload & clipboard paste Ctrl+V)
   const [candidatePhoto, setCandidatePhoto] = useState(null);
+  const [includePhotoInExport, setIncludePhotoInExport] = useState(false);
   const [additionalPhotos, setAdditionalPhotos] = useState([]); // [ { id, dataUrl, name, size } ]
 
   const [photoPasteNotice, setPhotoPasteNotice] = useState("");
@@ -168,12 +357,25 @@ function App() {
   // Extracted raw texts
 
   const [extractedJd, setExtractedJd] = useState("");
-  const [extractedResume, setExtractedResume] = useState("");
+  const [, setExtractedResume] = useState("");
 
-  // Output data
-
+  // Output data — ONE shared resumeData JSON state + unified Undo/Redo history
+  const [masterResume, setMasterResume] = useState(null);
+  const [isParsingMaster, setIsParsingMaster] = useState(false);
+  const [isProjectBankExpanded, setIsProjectBankExpanded] = useState(true);
   const [analysisData, setAnalysisData] = useState(null);
-  const [tailoredResume, setTailoredResume] = useState(null);
+  const [atsReport, setAtsReport] = useState(null);
+  const [suggestedProjects, setSuggestedProjects] = useState([]);
+  const [resumeState, dispatchResume] = useReducer(resumeHistoryReducer, {
+    past: [],
+    present: null,
+    future: []
+  });
+  const resumeData = resumeState.present;
+  const resumeHistory = resumeState.past;
+  const resumeFuture = resumeState.future;
+  const initResumeData = useCallback((data) => dispatchResume({ type: "INIT", payload: data }), []);
+  const setResumeDataWithHistory = useCallback((updater) => dispatchResume({ type: "COMMIT", payload: updater }), []);
   const [matchScore, setMatchScore] = useState(0);
 
   // AI Chatbox Copilot state (Multi-Page Resume + dedicated 1-Page Resume Copilot)
@@ -265,18 +467,12 @@ function App() {
       const reader = new FileReader();
 
       reader.onload = (event) => {
-
-        setTailoredResume((prev) => {
-
+        setResumeDataWithHistory((prev) => {
           if (!prev || !prev.projects) return prev;
           const newProjects = [...prev.projects];
-
           newProjects[projectIndex] = {
-
             ...newProjects[projectIndex],
-
             image: event.target.result
-
           };
           return { ...prev, projects: newProjects };
         });
@@ -286,17 +482,12 @@ function App() {
     }
   };
   const handleRemoveProjectPhoto = (projectIndex) => {
-
-    setTailoredResume((prev) => {
-
+    setResumeDataWithHistory((prev) => {
       if (!prev || !prev.projects) return prev;
       const newProjects = [...prev.projects];
       const updatedProj = { ...newProjects[projectIndex] };
-
       delete updatedProj.image;
-
       delete updatedProj.photo;
-
       newProjects[projectIndex] = updatedProj;
       return { ...prev, projects: newProjects };
     });
@@ -381,11 +572,10 @@ function App() {
   const [saveIndicator, setSaveIndicator] = useState("");
   const [resumeFont, setResumeFont] = useState("");
 
-  // Single-Page Resume states & refs
-  const [singlePageResume, setSinglePageResume] = useState(null);
-  const [singlePageResumeHistory, setSinglePageResumeHistory] = useState([]);
-  const [singlePageResumeFuture, setSinglePageResumeFuture] = useState([]);
-  const [singlePageAdvice, setSinglePageAdvice] = useState("");
+  // Shared layout & single-page preview states & refs
+  const [isOnePageFit, setIsOnePageFit] = useState(false);
+  const [documentFontDelta, setDocumentFontDelta] = useState(0);
+  const [layoutVersion, setLayoutVersion] = useState(0);
   const [singlePageDensity, setSinglePageDensity] = useState("normal");
   const [singlePageWordMode, setSinglePageWordMode] = useState(true);
   const [singlePageSaveIndicator, setSinglePageSaveIndicator] = useState("");
@@ -432,289 +622,113 @@ function App() {
     return () => document.removeEventListener("selectionchange", handleSelectionChange);
   }, []);
 
-  const triggerSinglePageSaveIndicator = (msg = "✓ Auto-Saved to Document") => {
+  const triggerSaveIndicator = useCallback((msg = "✓ Auto-Saved to Document") => {
+    setSaveIndicator(msg);
+    setTimeout(() => setSaveIndicator(""), 2500);
+  }, []);
+
+  const triggerSinglePageSaveIndicator = useCallback((msg = "✓ Auto-Saved to Document") => {
     setSinglePageSaveIndicator(msg);
     setTimeout(() => setSinglePageSaveIndicator(""), 2500);
-  };
+  }, []);
 
-  const setSinglePageResumeWithHistory = (updater) => {
-    setSinglePageResume((prev) => {
-      const next = typeof updater === "function" ? updater(prev) : updater;
-      if (prev) {
-        setSinglePageResumeHistory((h) => [...h.slice(-19), prev]);
-        setSinglePageResumeFuture([]);
+  const notifyTargetBanner = useCallback((mode, msg) => {
+    if (mode === "single") {
+      triggerSinglePageSaveIndicator(msg);
+    } else {
+      triggerSaveIndicator(msg);
+    }
+  }, [triggerSaveIndicator, triggerSinglePageSaveIndicator]);
+
+  const notifyAllBanners = useCallback((msg = "✓ Auto-Saved to Document") => {
+    triggerSaveIndicator(msg);
+    triggerSinglePageSaveIndicator(msg);
+  }, [triggerSaveIndicator, triggerSinglePageSaveIndicator]);
+
+  const undoResumeData = useCallback(() => {
+    if (resumeHistory.length === 0) return;
+    dispatchResume({ type: "UNDO" });
+    notifyAllBanners("↶ Undone");
+  }, [resumeHistory.length, notifyAllBanners]);
+
+  const redoResumeData = useCallback(() => {
+    if (resumeFuture.length === 0) return;
+    dispatchResume({ type: "REDO" });
+    notifyAllBanners("↷ Redone");
+  }, [resumeFuture.length, notifyAllBanners]);
+
+  // Global Ctrl+Z / Ctrl+Y / Ctrl+Shift+Z Undo/Redo when focus is not inside an editable text field
+  useEffect(() => {
+    const handleUndoRedoKeyDown = (e) => {
+      if (!resumeData) return;
+      const active = document.activeElement;
+      if (
+        active &&
+        (active.isContentEditable ||
+          active.tagName === "INPUT" ||
+          active.tagName === "TEXTAREA" ||
+          active.tagName === "SELECT")
+      ) {
+        return;
       }
-      return next;
-    });
-  };
-
-  const undoSinglePageResume = () => {
-    if (singlePageResumeHistory.length === 0) return;
-    const prev = singlePageResumeHistory[singlePageResumeHistory.length - 1];
-    setSinglePageResumeHistory((h) => h.slice(0, -1));
-    if (singlePageResume) {
-      setSinglePageResumeFuture((f) => [singlePageResume, ...f.slice(0, 19)]);
-    }
-    setSinglePageResume(prev);
-    triggerSinglePageSaveIndicator("↶ Undone");
-  };
-
-  const redoSinglePageResume = () => {
-    if (singlePageResumeFuture.length === 0) return;
-    const next = singlePageResumeFuture[0];
-    setSinglePageResumeFuture((f) => f.slice(1));
-    if (singlePageResume) {
-      setSinglePageResumeHistory((h) => [...h.slice(-19), singlePageResume]);
-    }
-    setSinglePageResume(next);
-    triggerSinglePageSaveIndicator("↷ Redone");
-  };
-
-  const updateSinglePageContactField = (field, val) => {
-    setSinglePageResumeWithHistory((prev) => {
-      if (!prev) return prev;
-      return {
-        ...prev,
-        contact: { ...(prev.contact || {}), [field]: val }
-      };
-    });
-    triggerSinglePageSaveIndicator("✓ Saved Contact Info");
-  };
-
-  const updateSinglePageSummary = (val) => {
-    setSinglePageResumeWithHistory((prev) => {
-      if (!prev) return prev;
-      return { ...prev, summary: val };
-    });
-    triggerSinglePageSaveIndicator("✓ Saved Summary");
-  };
-
-  const updateSinglePageSkillCategory = (cat, val) => {
-    setSinglePageResumeWithHistory((prev) => {
-      if (!prev || !prev.skills) return prev;
-      let items = typeof val === "string" ? val.split(",").map((s) => s.trim()).filter(Boolean) : val;
-      return {
-        ...prev,
-        skills: {
-          ...prev.skills,
-          [cat]: items
+      const mod = e.ctrlKey || e.metaKey;
+      if (!mod) return;
+      const key = e.key.toLowerCase();
+      if (key === "z" && !e.shiftKey) {
+        if (resumeHistory.length > 0) {
+          e.preventDefault();
+          undoResumeData();
         }
-      };
-    });
-    triggerSinglePageSaveIndicator("✓ Saved Skills");
-  };
-
-  const updateSinglePageExpRole = (index, val) => {
-    setSinglePageResumeWithHistory((prev) => {
-      if (!prev || !prev.experience) return prev;
-      const exp = [...prev.experience];
-      if (exp[index]) exp[index] = { ...exp[index], role: val };
-      return { ...prev, experience: exp };
-    });
-    triggerSinglePageSaveIndicator("✓ Saved Experience Role");
-  };
-
-  const updateSinglePageExpCompany = (index, val) => {
-    setSinglePageResumeWithHistory((prev) => {
-      if (!prev || !prev.experience) return prev;
-      const exp = [...prev.experience];
-      if (exp[index]) exp[index] = { ...exp[index], company: val };
-      return { ...prev, experience: exp };
-    });
-    triggerSinglePageSaveIndicator("✓ Saved Company");
-  };
-
-  const updateSinglePageExpDuration = (index, val) => {
-    setSinglePageResumeWithHistory((prev) => {
-      if (!prev || !prev.experience) return prev;
-      const exp = [...prev.experience];
-      if (exp[index]) exp[index] = { ...exp[index], duration: val };
-      return { ...prev, experience: exp };
-    });
-    triggerSinglePageSaveIndicator("✓ Saved Duration");
-  };
-
-  const updateSinglePageExpBullet = (jobIndex, bulletIndex, val) => {
-    setSinglePageResumeWithHistory((prev) => {
-      if (!prev || !prev.experience) return prev;
-      const exp = [...prev.experience];
-      if (exp[jobIndex]) {
-        const bullets = [...(exp[jobIndex].bullets || [])];
-        bullets[bulletIndex] = val;
-        exp[jobIndex] = { ...exp[jobIndex], bullets };
-      }
-      return { ...prev, experience: exp };
-    });
-    triggerSinglePageSaveIndicator("✓ Saved Experience Bullet");
-  };
-
-  const deleteSinglePageExpBullet = (jobIndex, bulletIndex) => {
-    setSinglePageResumeWithHistory((prev) => {
-      if (!prev || !prev.experience) return prev;
-      const exp = [...prev.experience];
-      if (exp[jobIndex]) {
-        const bullets = (exp[jobIndex].bullets || []).filter((_, idx) => idx !== bulletIndex);
-        exp[jobIndex] = { ...exp[jobIndex], bullets };
-      }
-      return { ...prev, experience: exp };
-    });
-    triggerSinglePageSaveIndicator("✓ Bullet Removed");
-  };
-
-  const updateSinglePageProjectName = (index, val) => {
-    setSinglePageResumeWithHistory((prev) => {
-      if (!prev || !prev.projects) return prev;
-      const projs = [...prev.projects];
-      if (projs[index]) projs[index] = { ...projs[index], name: val };
-      return { ...prev, projects: projs };
-    });
-    triggerSinglePageSaveIndicator("✓ Saved Project Name");
-  };
-
-  const updateSinglePageProjectTech = (index, val) => {
-    setSinglePageResumeWithHistory((prev) => {
-      if (!prev || !prev.projects) return prev;
-      const projs = [...prev.projects];
-      if (projs[index]) projs[index] = { ...projs[index], technologies: val };
-      return { ...prev, projects: projs };
-    });
-    triggerSinglePageSaveIndicator("✓ Saved Project Tech");
-  };
-
-  const updateSinglePageProjectBullet = (projIndex, bulletIndex, val) => {
-    setSinglePageResumeWithHistory((prev) => {
-      if (!prev || !prev.projects) return prev;
-      const projs = [...prev.projects];
-      if (projs[projIndex]) {
-        const bullets = [...(projs[projIndex].bullets || [])];
-        bullets[bulletIndex] = val;
-        projs[projIndex] = { ...projs[projIndex], bullets };
-      }
-      return { ...prev, projects: projs };
-    });
-    triggerSinglePageSaveIndicator("✓ Saved Project Bullet");
-  };
-
-  const deleteSinglePageProjBullet = (projIndex, bulletIndex) => {
-    setSinglePageResumeWithHistory((prev) => {
-      if (!prev || !prev.projects) return prev;
-      const projs = [...prev.projects];
-      if (projs[projIndex]) {
-        const bullets = (projs[projIndex].bullets || []).filter((_, idx) => idx !== bulletIndex);
-        projs[projIndex] = { ...projs[projIndex], bullets };
-      }
-      return { ...prev, projects: projs };
-    });
-    triggerSinglePageSaveIndicator("✓ Bullet Removed");
-  };
-
-  const updateSinglePageEduInstitution = (index, val) => {
-    setSinglePageResumeWithHistory((prev) => {
-      if (!prev || !prev.education) return prev;
-      const edu = [...prev.education];
-      if (edu[index]) {
-        if (typeof edu[index] === "object") {
-          edu[index] = { ...edu[index], institution: val };
-        } else {
-          edu[index] = val;
+      } else if (key === "y" || (key === "z" && e.shiftKey)) {
+        if (resumeFuture.length > 0) {
+          e.preventDefault();
+          redoResumeData();
         }
       }
-      return { ...prev, education: edu };
-    });
-    triggerSinglePageSaveIndicator("✓ Saved Education Institution");
-  };
+    };
+    window.addEventListener("keydown", handleUndoRedoKeyDown);
+    return () => window.removeEventListener("keydown", handleUndoRedoKeyDown);
+  }, [resumeData, resumeHistory.length, resumeFuture.length, undoResumeData, redoResumeData]);
 
-  const updateSinglePageEduYear = (index, val) => {
-    setSinglePageResumeWithHistory((prev) => {
-      if (!prev || !prev.education) return prev;
-      const edu = [...prev.education];
-      if (edu[index] && typeof edu[index] === "object") {
-        edu[index] = { ...edu[index], year: val, duration: val };
+  const recomputeAllLayouts = useCallback(() => {
+    if (resumeRef.current) {
+      try {
+        const multiLayout = computeMultiPageLayout(resumeRef.current);
+        setEstimatedPages(multiLayout.estimatedPages);
+        setPageBreaks(multiLayout.pageBreaks);
+      } catch (err) {
+        console.warn("Multi-page layout fallback:", err);
       }
-      return { ...prev, education: edu };
-    });
-    triggerSinglePageSaveIndicator("✓ Saved Education Year");
-  };
-
-  const updateSinglePageEduDegree = (index, val) => {
-    setSinglePageResumeWithHistory((prev) => {
-      if (!prev || !prev.education) return prev;
-      const edu = [...prev.education];
-      if (edu[index] && typeof edu[index] === "object") {
-        edu[index] = { ...edu[index], degree: val };
+    }
+    if (autoBalanceLayout && singlePageResumeRef.current && resumeData) {
+      try {
+        const metrics = computeSinglePageLayout(singlePageResumeRef.current, {
+          targetHeight: 1123,
+          fontSizeDelta: documentFontDelta
+        });
+        if (metrics) {
+          setSinglePageLayoutMetrics(metrics);
+        }
+      } catch (err) {
+        console.warn("Auto-balance layout safe fallback:", err);
       }
-      return { ...prev, education: edu };
-    });
-    triggerSinglePageSaveIndicator("✓ Saved Degree");
-  };
+    }
+  }, [autoBalanceLayout, resumeData, documentFontDelta]);
 
-  const updateSinglePageCert = (index, val) => {
-    setSinglePageResumeWithHistory((prev) => {
-      if (!prev || !prev.certifications) return prev;
-      const certs = [...prev.certifications];
-      certs[index] = val;
-      return { ...prev, certifications: certs };
-    });
-    triggerSinglePageSaveIndicator("✓ Saved Certification");
-  };
-
-  const deleteSinglePageCert = (index) => {
-    setSinglePageResumeWithHistory((prev) => {
-      if (!prev || !prev.certifications) return prev;
-      const certs = prev.certifications.filter((_, idx) => idx !== index);
-      return { ...prev, certifications: certs };
-    });
-    triggerSinglePageSaveIndicator("✓ Certification Removed");
-  };
-
-  const handleSinglePageRefresh = async () => {
-    if (!singlePageResume && !tailoredResume) return;
+  // Refresh Resume (Single-Page toolbar): ONLY re-layouts resumeData, never regenerates from master resume
+  const handleSinglePageRefresh = () => {
+    if (!resumeData || isSinglePageRefreshing) return;
     setIsSinglePageRefreshing(true);
-    triggerSinglePageSaveIndicator("⟳ Regenerating Single-Page Resume...");
-    try {
-      const safeJd = (extractedJd || jdText || "Software Engineer target role requirements").trim();
-      const safeResume = (extractedResume || JSON.stringify(singlePageResume || tailoredResume || {})).trim();
-      const response = await fetch(`${API_BASE}/analyze-single-page`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          jd_text: safeJd,
-          resume_text: safeResume,
-          resume_filename: resume ? resume.name : "Master_Resume",
-          base_tailored_resume: tailoredResume || singlePageResume
-        })
-      });
-      const data = await response.json();
-      const refreshed = data.single_page_tailored_content || data.single_page_resume;
-      if (response.ok && refreshed) {
-        setSinglePageResumeWithHistory(refreshed);
-        if (data.single_page_advice || data.advice) {
-          setSinglePageAdvice(data.single_page_advice || data.advice);
-        }
-        triggerSinglePageSaveIndicator("✓ Single-Page Resume Refreshed!");
-        setSinglePageChatMessages((prev) => [
-          ...prev,
-          {
-            id: Date.now(),
-            sender: "ai",
-            text: "🔄 Your 1-Page Resume has been freshly regenerated with strict A4 density and updated bullet points!",
-            time: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
-            changes: []
-          }
-        ]);
-      } else {
-        throw new Error(data.detail || "Refresh failed");
-      }
-    } catch (err) {
-      console.error("Single page refresh failed:", err);
-      triggerSinglePageSaveIndicator("⚠️ Refresh failed, keeping current");
-    } finally {
+    setLayoutVersion((v) => v + 1);
+    requestAnimationFrame(() => {
+      recomputeAllLayouts();
+      triggerSinglePageSaveIndicator("✓ Layout Refreshed!");
       setIsSinglePageRefreshing(false);
-    }
+    });
   };
 
   const handleDownloadSinglePageDocx = async () => {
-    if (!singlePageResume) return;
+    if (!resumeData) return;
     setIsSinglePageDownloading(true);
     triggerSinglePageSaveIndicator("📥 Preparing Single-Page DOCX...");
     try {
@@ -730,16 +744,19 @@ function App() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           tailored_content: {
-            ...singlePageResume,
-            photo: candidatePhoto,
+            ...resumeData,
+            ats_mode: true,
+            include_photo: includePhotoInExport,
+            photo: includePhotoInExport ? candidatePhoto : null,
+            job_title: resumeData.job_title || analysisData?.job_title || "",
             font_family: resumeFont || "",
             preview_typography: {
-              body_px: measure('.resume-summary-text, .resume-skill-row, .exp-bullets', 'fontSize', 9.8),
-              name_px: measure('.candidate-name', 'fontSize', 19),
-              heading_px: measure('.resume-sec-title', 'fontSize', 11),
-              header_px: measure('.exp-role, .proj-name', 'fontSize', 10.5),
-              bullet_px: measure('.exp-bullets, .proj-bullets', 'fontSize', 9.8),
-              line_height: parseFloat(getComputedStyle(paper).getPropertyValue('--body-line-height')) || 1.28,
+              body_px: measure('.resume-summary-text, .resume-skill-row, .exp-bullets', 'fontSize', 10),
+              name_px: measure('.candidate-name', 'fontSize', 15),
+              heading_px: measure('.resume-sec-title', 'fontSize', 10.5),
+              header_px: measure('.exp-role, .proj-name', 'fontSize', 10),
+              bullet_px: measure('.exp-bullets, .proj-bullets', 'fontSize', 10),
+              line_height: parseFloat(getComputedStyle(paper).getPropertyValue('--body-line-height')) || 1.25,
               section_gap_px: parseFloat(getComputedStyle(paper).getPropertyValue('--section-gap')) || 5
             }
           }
@@ -750,9 +767,7 @@ function App() {
       const url = window.URL.createObjectURL(blob);
       const a = document.createElement("a");
       a.href = url;
-      const rawName = singlePageResume.name || singlePageResume.contact?.name || "Tailored";
-      const candidateName = String(rawName).trim().replace(/[^a-zA-Z0-9_-]+/g, "_");
-      a.download = `${candidateName}_Single_Page_Resume.docx`;
+      a.download = buildAtsFilename(resumeData, analysisData, "docx");
       document.body.appendChild(a);
       a.click();
       a.remove();
@@ -767,77 +782,20 @@ function App() {
   };
 
   const handleDownloadSinglePagePdf = async () => {
-    if (!singlePageResume) return;
+    if (!resumeData) return;
     setIsSinglePageDownloadingPdf(true);
-    triggerSinglePageSaveIndicator("📄 Generating Single-Page PDF...");
-    let exportContainer;
-    const previousScroll = { x: window.scrollX, y: window.scrollY };
+    triggerSinglePageSaveIndicator("📄 Generating Text-Selectable ATS PDF...");
     try {
-      window.scrollTo(0, 0);
-      await document.fonts.ready;
-      const paper = singlePageResumeRef.current;
-      if (!paper) throw new Error("Resume preview is not available");
-      exportContainer = document.createElement('div');
-      Object.assign(exportContainer.style, {
-        position: 'fixed', left: '-10000px', top: '0', width: '794px',
-        margin: '0', padding: '0', transform: 'none', zoom: '1'
-      });
-      const clone = paper.cloneNode(true);
-      const originals = [paper, ...paper.querySelectorAll('*')];
-      const copies = [clone, ...clone.querySelectorAll('*')];
-      originals.forEach((original, index) => {
-        const style = getComputedStyle(original);
-        const copy = copies[index];
-        copy.style.fontFamily = style.fontFamily;
-        copy.style.fontSize = style.fontSize;
-        copy.style.fontWeight = style.fontWeight;
-        copy.style.fontStyle = style.fontStyle;
-        copy.style.lineHeight = style.lineHeight;
-      });
-      clone.querySelectorAll('button').forEach((button) => button.remove());
-      Object.assign(clone.style, {
-        width: '794px', maxWidth: 'none', minHeight: '1123px', height: 'auto',
-        margin: '0', transform: 'none', zoom: '1', boxShadow: 'none',
-        borderColor: 'transparent', transition: 'none', breakAfter: 'auto',
-        pageBreakAfter: 'auto'
-      });
-      exportContainer.appendChild(clone);
-      document.body.appendChild(exportContainer);
-
-      const sections = [...clone.querySelectorAll('.resume-paper-block')];
-      const textElements = [clone, ...clone.querySelectorAll('*')];
-      for (let step = 0; clone.scrollHeight > 1123 && step < 100; step += 1) {
-        textElements.forEach((element) => {
-          const fontSize = parseFloat(element.style.fontSize);
-          const lineHeight = parseFloat(element.style.lineHeight);
-          if (Number.isFinite(fontSize) && fontSize > 4) {
-            const nextSize = Math.max(4, fontSize - 0.25);
-            element.style.fontSize = `${nextSize}px`;
-            if (Number.isFinite(lineHeight)) element.style.lineHeight = `${lineHeight * nextSize / fontSize}px`;
-          }
-        });
-        sections.forEach((section) => {
-          const gap = parseFloat(getComputedStyle(section).marginBottom);
-          if (Number.isFinite(gap)) section.style.marginBottom = `${Math.max(0, gap - 0.25)}px`;
-        });
-      }
-      if (clone.scrollHeight > 1123) throw new Error('Resume content is too long to fit on one page.');
-      const { default: html2canvas } = await import('html2canvas');
-      const canvas = await html2canvas(clone, {
-        scale: 2,
-        backgroundColor: '#ffffff',
-        scrollX: 0,
-        scrollY: 0,
-        windowWidth: 794
-      });
       const response = await fetch(`${API_BASE}/download-single-page-pdf`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          preview_image: canvas.toDataURL('image/png'),
           tailored_content: {
-            ...singlePageResume,
-            photo: candidatePhoto,
+            ...resumeData,
+            ats_mode: true,
+            include_photo: includePhotoInExport,
+            photo: includePhotoInExport ? candidatePhoto : null,
+            job_title: resumeData.job_title || analysisData?.job_title || "",
             font_family: resumeFont || ""
           }
         })
@@ -847,9 +805,7 @@ function App() {
       const url = window.URL.createObjectURL(blob);
       const a = document.createElement("a");
       a.href = url;
-      const rawName = singlePageResume.name || singlePageResume.contact?.name || "Tailored";
-      const candidateName = String(rawName).trim().replace(/[^a-zA-Z0-9_-]+/g, "_");
-      a.download = `${candidateName}_Single_Page_Resume.pdf`;
+      a.download = buildAtsFilename(resumeData, analysisData, "pdf");
       document.body.appendChild(a);
       a.click();
       a.remove();
@@ -859,17 +815,18 @@ function App() {
       console.error("Single-page PDF download error:", err);
       triggerSinglePageSaveIndicator("⚠️ PDF download error");
     } finally {
-      exportContainer?.remove();
-      window.scrollTo(previousScroll.x, previousScroll.y);
       setIsSinglePageDownloadingPdf(false);
     }
   };
 
-  // Auto-balance single-page layout when content changes
+  // Auto-balance single-page layout when shared resumeData or layout settings change
   useEffect(() => {
-    if (autoBalanceLayout && singlePageResumeRef.current && singlePageResume) {
+    if (autoBalanceLayout && singlePageResumeRef.current && resumeData) {
       try {
-        const metrics = computeSinglePageLayout(singlePageResumeRef.current, { targetHeight: 1123 });
+        const metrics = computeSinglePageLayout(singlePageResumeRef.current, {
+          targetHeight: 1123,
+          fontSizeDelta: documentFontDelta
+        });
         if (metrics) {
           setSinglePageLayoutMetrics(metrics);
         }
@@ -877,56 +834,45 @@ function App() {
         console.warn("Auto-balance layout safe fallback:", err);
       }
     }
-  }, [singlePageResume, autoBalanceLayout, singlePageDensity]);
-  const triggerSaveIndicator = (msg = "✓ Auto-Saved to Document") => {
-
-    setSaveIndicator(msg);
-
-    setTimeout(() => setSaveIndicator(""), 2500);
-  };
-  const notifyTargetBanner = (mode, msg) => {
-    if (mode === "single") {
-      triggerSinglePageSaveIndicator(msg);
-    } else {
-      triggerSaveIndicator(msg);
-    }
-  };
+  }, [resumeData, autoBalanceLayout, singlePageDensity, candidatePhoto, documentFontDelta, resumeFont, layoutVersion]);
 
   const handleSelectionSizeAdjust = (delta, preferredMode = null) => {
+    const targetMode = preferredMode || lastActiveResumeRef.current;
     const resolved = resolveActiveResumeSelection({
       multiRef: resumeRef,
       singleRef: singlePageResumeRef,
       savedSelectionsRef,
-      preferredMode: preferredMode || lastActiveResumeRef.current
+      preferredMode: targetMode
     });
 
-    if (!resolved) {
-      notifyTargetBanner(
-        preferredMode || lastActiveResumeRef.current,
-        "💡 Select text in the resume first to resize"
-      );
-      return;
+    if (resolved) {
+      try {
+        const result = applyFontSizeDeltaToRange(
+          resolved.range,
+          delta,
+          resolved.container,
+          resolved.selection
+        );
+        if (result) {
+          if (result.nextRange) {
+            savedSelectionsRef.current[resolved.mode] = result.nextRange.cloneRange();
+          }
+          setLayoutVersion((v) => v + 1);
+          notifyTargetBanner(resolved.mode, `✓ Selected Text: ${result.metric}px`);
+          return;
+        }
+      } catch (err) {
+        console.warn("Selection size adjust fallback:", err);
+      }
     }
 
-    try {
-      const result = applyFontSizeDeltaToRange(
-        resolved.range,
-        delta,
-        resolved.container,
-        resolved.selection
-      );
-      if (!result) {
-        notifyTargetBanner(resolved.mode, "💡 Select text in the resume first to resize");
-        return;
-      }
-      if (result.nextRange) {
-        savedSelectionsRef.current[resolved.mode] = result.nextRange.cloneRange();
-      }
-      notifyTargetBanner(resolved.mode, `✓ Selected Text: ${result.metric}px`);
-    } catch (err) {
-      console.warn("Selection size adjust fallback:", err);
-      notifyTargetBanner(resolved.mode, "💡 Could not resize selection");
-    }
+    // Document-wide font size re-layout (never regenerates resumeData)
+    setDocumentFontDelta((prev) => {
+      const next = Math.max(-3, Math.min(5, Math.round((prev + delta * 0.5) * 10) / 10));
+      return next;
+    });
+    setLayoutVersion((v) => v + 1);
+    notifyTargetBanner(targetMode, delta > 0 ? "✓ Font Size Increased" : "✓ Font Size Decreased");
   };
 
   const handleSelectionFontChange = (fontFamily, preferredMode = null) => {
@@ -950,6 +896,7 @@ function App() {
           if (result.nextRange) {
             savedSelectionsRef.current[resolved.mode] = result.nextRange.cloneRange();
           }
+          setLayoutVersion((v) => v + 1);
           const fontName = fontFamily
             ? fontFamily.split(",")[0].replace(/['"]/g, "")
             : "Default";
@@ -963,351 +910,245 @@ function App() {
 
     if (!fontFamily) {
       setResumeFont("");
+      setLayoutVersion((v) => v + 1);
       notifyTargetBanner(targetMode, "✓ Document Font: Default");
       return;
     }
 
     setResumeFont(fontFamily);
+    setLayoutVersion((v) => v + 1);
     const fontName = fontFamily.split(",")[0].replace(/['"]/g, "");
     notifyTargetBanner(targetMode, `✓ Document Font: ${fontName}`);
   };
+
+  // Unified manual edit handlers — write back to shared resumeData + Undo/Redo history
   const updateField = (field, value) => {
-
-    setTailoredResume((prev) => {
-
+    setResumeDataWithHistory((prev) => {
       if (!prev) return prev;
       return { ...prev, [field]: value };
     });
-
-    triggerSaveIndicator();
+    notifyAllBanners();
   };
+
   const updateContactField = (field, value) => {
-
-    setTailoredResume((prev) => {
-
+    setResumeDataWithHistory((prev) => {
       if (!prev) return prev;
-      const contactObj = typeof prev.contact === "object" ? { ...prev.contact } : {};
-
+      const contactObj = typeof prev.contact === "object" && prev.contact !== null ? { ...prev.contact } : {};
       contactObj[field] = value;
       return { ...prev, contact: contactObj };
     });
-
-    triggerSaveIndicator();
+    notifyAllBanners("✓ Saved Contact Info");
   };
-  const updateSkillCategory = (category, valueString) => {
 
-    setTailoredResume((prev) => {
-
+  const updateSkillCategory = (category, valueString, newCategory = null) => {
+    setResumeDataWithHistory((prev) => {
       if (!prev) return prev;
-      const skillsObj = typeof prev.skills === "object" && !Array.isArray(prev.skills) ? { ...prev.skills } : {};
-      const tokens = valueString.split(",").map((s) => s.trim()).filter(Boolean);
-
-      skillsObj[category] = tokens;
+      const tokens = typeof valueString === "string"
+        ? valueString.split(",").map((s) => s.trim()).filter(Boolean)
+        : valueString;
+      const nextCatName = newCategory !== null ? String(newCategory).replace(/:\s*$/, "").trim() : category;
+      if (Array.isArray(prev.skills)) {
+        const nextSkills = prev.skills.map((entry) =>
+          entry && typeof entry === "object" && entry.category === category
+            ? {
+                ...entry,
+                category: nextCatName || entry.category,
+                ...(valueString !== null ? { items: tokens } : {})
+              }
+            : entry
+        );
+        return { ...prev, skills: nextSkills };
+      }
+      const skillsObj = typeof prev.skills === "object" && prev.skills !== null ? { ...prev.skills } : {};
+      if (newCategory !== null && nextCatName && nextCatName !== category) {
+        const existingItems = skillsObj[category];
+        delete skillsObj[category];
+        skillsObj[nextCatName] = valueString !== null ? tokens : existingItems;
+      } else if (valueString !== null) {
+        skillsObj[category] = tokens;
+      }
       return { ...prev, skills: skillsObj };
     });
-
-    triggerSaveIndicator();
+    notifyAllBanners("✓ Saved Skills");
   };
+
   const updateExpField = (expIdx, field, value) => {
-
-    setTailoredResume((prev) => {
-
+    setResumeDataWithHistory((prev) => {
       if (!prev || !prev.experience) return prev;
       const newExp = [...prev.experience];
-
       if (newExp[expIdx]) {
-
-        newExp[expIdx] = { ...newExp[expIdx], [field]: value };
+        const entry = { ...newExp[expIdx], [field]: value };
+        if (field === "role" && "title" in entry) entry.title = value;
+        if (field === "duration" && "dates" in entry) entry.dates = value;
+        newExp[expIdx] = entry;
       }
       return { ...prev, experience: newExp };
     });
-
-    triggerSaveIndicator();
+    notifyAllBanners("✓ Saved Experience");
   };
+
   const updateExpBullet = (expIdx, bIdx, value) => {
-
-    setTailoredResume((prev) => {
-
+    setResumeDataWithHistory((prev) => {
       if (!prev || !prev.experience) return prev;
       const newExp = [...prev.experience];
-
       if (newExp[expIdx] && newExp[expIdx].bullets) {
         const newBullets = [...newExp[expIdx].bullets];
-
         newBullets[bIdx] = value;
-
         newExp[expIdx] = { ...newExp[expIdx], bullets: newBullets };
       }
       return { ...prev, experience: newExp };
     });
-
-    triggerSaveIndicator();
+    notifyAllBanners("✓ Saved Experience Bullet");
   };
+
   const addExpBullet = (expIdx) => {
-
-    setTailoredResume((prev) => {
-
+    setResumeDataWithHistory((prev) => {
       if (!prev || !prev.experience) return prev;
       const newExp = [...prev.experience];
-
       if (newExp[expIdx]) {
         const newBullets = [...(newExp[expIdx].bullets || []), "Engineered and optimized core backend systems, increasing operational throughput by 30%."];
-
         newExp[expIdx] = { ...newExp[expIdx], bullets: newBullets };
       }
       return { ...prev, experience: newExp };
     });
-
-    triggerSaveIndicator("✓ Bullet Added");
+    notifyAllBanners("✓ Bullet Added");
   };
+
   const deleteExpBullet = (expIdx, bIdx) => {
-
-    setTailoredResume((prev) => {
-
+    setResumeDataWithHistory((prev) => {
       if (!prev || !prev.experience) return prev;
       const newExp = [...prev.experience];
-
       if (newExp[expIdx] && newExp[expIdx].bullets) {
         const newBullets = newExp[expIdx].bullets.filter((_, i) => i !== bIdx);
-
         newExp[expIdx] = { ...newExp[expIdx], bullets: newBullets };
       }
       return { ...prev, experience: newExp };
     });
-
-    triggerSaveIndicator("✓ Bullet Removed");
+    notifyAllBanners("✓ Bullet Removed");
   };
+
   const updateProjField = (projIdx, field, value) => {
-
-    setTailoredResume((prev) => {
-
+    setResumeDataWithHistory((prev) => {
       if (!prev || !prev.projects) return prev;
       const newProj = [...prev.projects];
-
       if (newProj[projIdx]) {
-
-        newProj[projIdx] = { ...newProj[projIdx], [field]: value };
+        const entry = { ...newProj[projIdx], [field]: value };
+        if (field === "name" && "title" in entry) entry.title = value;
+        newProj[projIdx] = entry;
       }
       return { ...prev, projects: newProj };
     });
-
-    triggerSaveIndicator();
+    notifyAllBanners("✓ Saved Project");
   };
+
   const updateProjBullet = (projIdx, bIdx, value) => {
-
-    setTailoredResume((prev) => {
-
+    setResumeDataWithHistory((prev) => {
       if (!prev || !prev.projects) return prev;
       const newProj = [...prev.projects];
-
       if (newProj[projIdx] && newProj[projIdx].bullets) {
         const newBullets = [...newProj[projIdx].bullets];
-
         newBullets[bIdx] = value;
-
         newProj[projIdx] = { ...newProj[projIdx], bullets: newBullets };
       }
       return { ...prev, projects: newProj };
     });
-
-    triggerSaveIndicator();
+    notifyAllBanners("✓ Saved Project Bullet");
   };
+
   const addProjBullet = (projIdx) => {
-
-    setTailoredResume((prev) => {
-
+    setResumeDataWithHistory((prev) => {
       if (!prev || !prev.projects) return prev;
       const newProj = [...prev.projects];
-
       if (newProj[projIdx]) {
         const newBullets = [...(newProj[projIdx].bullets || []), "Implemented scalable microservices and database queries, delivering 30% performance gain."];
-
         newProj[projIdx] = { ...newProj[projIdx], bullets: newBullets };
       }
       return { ...prev, projects: newProj };
     });
-
-    triggerSaveIndicator("✓ Project Bullet Added");
+    notifyAllBanners("✓ Project Bullet Added");
   };
+
   const deleteProjBullet = (projIdx, bIdx) => {
-
-    setTailoredResume((prev) => {
-
+    setResumeDataWithHistory((prev) => {
       if (!prev || !prev.projects) return prev;
       const newProj = [...prev.projects];
-
       if (newProj[projIdx] && newProj[projIdx].bullets) {
         const newBullets = newProj[projIdx].bullets.filter((_, i) => i !== bIdx);
-
         newProj[projIdx] = { ...newProj[projIdx], bullets: newBullets };
       }
       return { ...prev, projects: newProj };
     });
-
-    triggerSaveIndicator("✓ Project Bullet Removed");
+    notifyAllBanners("✓ Bullet Removed");
   };
+
   const updateEduField = (eduIdx, field, value) => {
-
-    setTailoredResume((prev) => {
-
+    setResumeDataWithHistory((prev) => {
       if (!prev || !prev.education) return prev;
       const newEdu = [...prev.education];
-
       if (newEdu[eduIdx]) {
-
-        newEdu[eduIdx] = { ...newEdu[eduIdx], [field]: value };
+        if (typeof newEdu[eduIdx] === "object") {
+          const entry = { ...newEdu[eduIdx], [field]: value };
+          if (field === "year") {
+            entry.duration = value;
+          } else if (field === "institution" && value.includes("—")) {
+            entry.location = "";
+          } else if (field === "degree") {
+            entry.score = "";
+          }
+          newEdu[eduIdx] = entry;
+        } else {
+          newEdu[eduIdx] = value;
+        }
       }
       return { ...prev, education: newEdu };
     });
-
-    triggerSaveIndicator();
+    notifyAllBanners("✓ Saved Education");
   };
+
   const updateCert = (certIdx, value) => {
-
-    setTailoredResume((prev) => {
-
+    setResumeDataWithHistory((prev) => {
       if (!prev || !prev.certifications) return prev;
       const newCerts = [...prev.certifications];
-
       newCerts[certIdx] = value;
       return { ...prev, certifications: newCerts };
     });
-
-    triggerSaveIndicator();
+    notifyAllBanners("✓ Saved Certification");
   };
+
   const addCert = () => {
-
-    setTailoredResume((prev) => {
-
+    setResumeDataWithHistory((prev) => {
       if (!prev) return prev;
       const newCerts = [...(prev.certifications || []), "AWS Certified Solutions Architect - Associate"];
       return { ...prev, certifications: newCerts };
     });
+    notifyAllBanners("✓ Certification Added");
+  };
 
-    triggerSaveIndicator("✓ Certification Added");
+  const deleteCert = (certIdx) => {
+    setResumeDataWithHistory((prev) => {
+      if (!prev || !prev.certifications) return prev;
+      const newCerts = prev.certifications.filter((_, idx) => idx !== certIdx);
+      return { ...prev, certifications: newCerts };
+    });
+    notifyAllBanners("✓ Certification Removed");
   };
 
   useEffect(() => {
-
-    if (tailoredResume) {
+    if (resumeData) {
       const updatePageLayout = () => {
-
         if (!resumeRef.current) return;
-        const paper = resumeRef.current;
-
-        paper.querySelectorAll(".page-break-target").forEach((el) => {
-
-          el.classList.remove("page-break-target");
-        });
-        const scrollH = paper.scrollHeight;
-        const count = Math.max(1, Math.ceil(scrollH / 1120));
-
-        setEstimatedPages(count);
-
-        if (count <= 1) {
-
-          setPageBreaks([]);
-          return;
-        }
-        const paperRect = paper.getBoundingClientRect();
-        const pageThreshold = 1060;
-        const PAGE_HEIGHT = 1120;
-        const BREAK_GAP = 60;
-        const candidates = Array.from(
-
-          paper.querySelectorAll(
-
-            ".resume-paper-block, .resume-exp-item, .exp-bullets > li, .resume-proj-item, .proj-bullets > li, .resume-edu-item, .cert-list > li"
-
-          )
-        );
-        const breaks = [];
-        let accumulatedShift = 0;
-
-        for (let p = 1; p < count; p++) {
-          const currentThreshold =
-
-            (p - 1) * PAGE_HEIGHT + pageThreshold + accumulatedShift;
-          let targetEl = null;
-
-          for (let i = 0; i < candidates.length; i++) {
-            const el = candidates[i];
-            const elTop = el.getBoundingClientRect().top - paperRect.top;
-
-            if (elTop >= currentThreshold) {
-
-              targetEl = el;
-
-              break;
-            }
-          }
-
-          if (targetEl) {
-
-            if (targetEl.tagName.toLowerCase() === "li") {
-              const parentBlock = targetEl.closest(
-
-                ".resume-exp-item, .resume-proj-item"
-
-              );
-
-              if (parentBlock) {
-                const parentTop =
-
-                  parentBlock.getBoundingClientRect().top - paperRect.top;
-
-                if (currentThreshold - parentTop < 90) {
-
-                  targetEl = parentBlock;
-                }
-              }
-            }
-
-            targetEl.classList.add("page-break-target");
-
-            accumulatedShift += BREAK_GAP;
-            const currentPaperRect = paper.getBoundingClientRect();
-            const elRelTop =
-
-              targetEl.getBoundingClientRect().top - currentPaperRect.top;
-            const guideTop = Math.round(elRelTop - BREAK_GAP / 2);
-
-            breaks.push({
-
-              page: p,
-
-              top: guideTop,
-
-              label: `✂ Page ${p} End / Page ${p + 1} Start`
-
-            });
-          } else {
-
-            breaks.push({
-
-              page: p,
-
-              top: Math.round(p * PAGE_HEIGHT + accumulatedShift),
-
-              label: `✂ Page ${p} End / Page ${p + 1} Start`
-
-            });
-          }
-        }
-
-        setPageBreaks(breaks);
+        const multiLayout = computeMultiPageLayout(resumeRef.current);
+        setEstimatedPages(multiLayout.estimatedPages);
+        setPageBreaks(multiLayout.pageBreaks);
       };
       const timer = setTimeout(updatePageLayout, 150);
-
       window.addEventListener("resize", updatePageLayout);
       return () => {
-
         clearTimeout(timer);
-
         window.removeEventListener("resize", updatePageLayout);
       };
     }
-  }, [tailoredResume, candidatePhoto]);
+  }, [resumeData, candidatePhoto, isOnePageFit, documentFontDelta, resumeFont, layoutVersion]);
 
   // Ollama health state
 
@@ -1391,6 +1232,244 @@ function App() {
 
     checkHealth();
   }, []);
+
+  const handleMasterResumeFileSelect = async (file) => {
+    if (!file) return;
+    setResume(file);
+    setErrorMessage("");
+    setIsParsingMaster(true);
+    try {
+      const formData = new FormData();
+      formData.append("resume", file);
+      const res = await fetch(`${API_BASE}/parse-master-resume`, {
+        method: "POST",
+        body: formData
+      });
+      const data = await res.json();
+      if (res.ok && data?.master_resume) {
+        setMasterResume(data.master_resume);
+        if (data.resume_text) {
+          setExtractedResume(data.resume_text);
+        }
+        setIsProjectBankExpanded(true);
+      }
+    } catch (parseErr) {
+      console.warn("Master resume pre-parse warning:", parseErr);
+    } finally {
+      setIsParsingMaster(false);
+    }
+  };
+
+  const updateProjectBankItem = (index, field, value) => {
+    setMasterResume((prev) => {
+      if (!prev) return prev;
+      const currentBank = Array.isArray(prev.project_bank) ? prev.project_bank : [];
+      const nextBank = currentBank.map((item, idx) =>
+        idx === index ? { ...item, [field]: value } : item
+      );
+      return { ...prev, project_bank: nextBank, projects: nextBank };
+    });
+  };
+
+  const addProjectBankItem = () => {
+    setMasterResume((prev) => {
+      const base = prev || {
+        name: "",
+        contact: {},
+        summary: "",
+        skills: {},
+        experience: [],
+        education: [],
+        certifications: [],
+        project_bank: []
+      };
+      const currentBank = Array.isArray(base.project_bank) ? base.project_bank : [];
+      const nextBank = [
+        ...currentBank,
+        {
+          title: "New Project",
+          stack: "",
+          description: "",
+          bullets: [""],
+          link: ""
+        }
+      ];
+      return { ...base, project_bank: nextBank, projects: nextBank };
+    });
+    setIsProjectBankExpanded(true);
+  };
+
+  const removeProjectBankItem = (index) => {
+    setMasterResume((prev) => {
+      if (!prev) return prev;
+      const currentBank = Array.isArray(prev.project_bank) ? prev.project_bank : [];
+      const nextBank = currentBank.filter((_, idx) => idx !== index);
+      return { ...prev, project_bank: nextBank, projects: nextBank };
+    });
+  };
+
+  const handleAddBuiltProject = (sp, spIdx) => {
+    const bullets = Array.isArray(sp.bullets) ? sp.bullets : [];
+    const newResumeProj = {
+      name: sp.title || sp.name || "Built Project",
+      technologies: sp.stack || sp.technologies || "",
+      description: sp.description || "",
+      bullets,
+      link: sp.link || ""
+    };
+    setResumeDataWithHistory((prev) => {
+      if (!prev) return prev;
+      return {
+        ...prev,
+        projects: [...(prev.projects || []), newResumeProj]
+      };
+    });
+    setMasterResume((prev) => {
+      if (!prev) return prev;
+      const bank = Array.isArray(prev.project_bank) ? prev.project_bank : [];
+      const exists = bank.some(
+        (b) => String(b.title || "").trim().toLowerCase() === String(newResumeProj.name).trim().toLowerCase()
+      );
+      if (exists) return prev;
+      const nextBank = [
+        ...bank,
+        {
+          title: newResumeProj.name,
+          stack: newResumeProj.technologies,
+          description: newResumeProj.description,
+          bullets,
+          link: newResumeProj.link
+        }
+      ];
+      return { ...prev, project_bank: nextBank, projects: nextBank };
+    });
+    setSuggestedProjects((prev) => prev.filter((_, idx) => idx !== spIdx));
+    setLayoutVersion((v) => v + 1);
+    notifyAllBanners("✓ Added built project to resume");
+  };
+
+  const renderAtsReportSidebar = () => {
+    const score = atsReport?.match_score ?? matchScore ?? 0;
+    const matched = atsReport?.matched_keywords ?? analysisData?.matching_skills ?? [];
+    const missing = atsReport?.missing_skills ?? analysisData?.missing_skills ?? [];
+    const warnings = atsReport?.warnings ?? analysisData?.warnings ?? [];
+
+    return (
+      <aside className="ats-report-sidebar" aria-label="ATS Report">
+        <div className="match-gauge-card ats-sidebar-gauge">
+          <div className="gauge-circle">
+            <span className="gauge-number">{score}%</span>
+            <span className="gauge-label">ATS Score</span>
+          </div>
+          <p className="gauge-caption">ATS Report</p>
+          <small className="ats-disclaimer">
+            Live keyword &amp; gap match against Target JD.
+          </small>
+        </div>
+
+        <div className="match-column">
+          <div className="column-header matched-header">
+            <span className="badge-icon">✓</span>
+            <h4>Matched Keywords ({matched.length})</h4>
+          </div>
+          <div className="chip-group">
+            {matched.length > 0 ? (
+              matched.map((kw, idx) => (
+                <span key={idx} className="chip chip-match">
+                  ✓ {kw}
+                </span>
+              ))
+            ) : (
+              <span className="muted-text">None detected yet</span>
+            )}
+          </div>
+        </div>
+
+        <div className="match-column">
+          <div className="column-header missing-header">
+            <span className="badge-icon">!</span>
+            <h4>Missing Keywords ({missing.length})</h4>
+          </div>
+          <div className="chip-group">
+            {missing.length > 0 ? (
+              missing.map((kw, idx) => (
+                <span key={idx} className="chip chip-missing">
+                  {kw}
+                </span>
+              ))
+            ) : (
+              <span className="muted-text">No missing JD keywords</span>
+            )}
+          </div>
+        </div>
+
+        {warnings.length > 0 && (
+          <div className="match-column">
+            <div className="column-header missing-header">
+              <span className="badge-icon">!</span>
+              <h4>Warnings ({warnings.length})</h4>
+            </div>
+            <ul className="changes-bullets-list" style={{ marginBottom: 0 }}>
+              {warnings.map((w, idx) => (
+                <li key={idx}>{w}</li>
+              ))}
+            </ul>
+          </div>
+        )}
+      </aside>
+    );
+  };
+
+  const renderSuggestedProjectsPanel = () => {
+    if (!Array.isArray(suggestedProjects) || suggestedProjects.length === 0) return null;
+    return (
+      <div className="changelog-card suggested-projects-panel" style={{ marginTop: "20px" }}>
+        <div className="card-top-header" style={{ justifyContent: "space-between", flexWrap: "wrap", gap: "8px" }}>
+          <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
+            <span className="card-icon">💡</span>
+            <h4>Suggested Projects ({suggestedProjects.length})</h4>
+          </div>
+          <span className="chip chip-missing">Not on resume — build before adding</span>
+        </div>
+        <div className="transforms-list" style={{ marginTop: "10px" }}>
+          {suggestedProjects.map((sp, spIdx) => (
+            <div key={spIdx} className="project-transform-item">
+              <div className="proj-title-row" style={{ justifyContent: "space-between", flexWrap: "wrap", gap: "8px" }}>
+                <div>
+                  <span className="proj-num">Idea #{spIdx + 1}</span>
+                  <strong>{sp.title}</strong>
+                </div>
+                <button
+                  type="button"
+                  className="btn-word-toggle"
+                  onClick={() => handleAddBuiltProject(sp, spIdx)}
+                  title="Add this project into your resume once you have built it"
+                >
+                  I built this - add to resume
+                </button>
+              </div>
+              {sp.stack && (
+                <div className="migration-pill">
+                  <span className="pill-to">{sp.stack}</span>
+                </div>
+              )}
+              <div className="proj-details-box">
+                {sp.description && <p className="proj-transform-desc">{sp.description}</p>}
+                {Array.isArray(sp.bullets) && sp.bullets.length > 0 && (
+                  <ul className="changes-bullets-list" style={{ marginTop: "6px" }}>
+                    {sp.bullets.map((b, bIdx) => (
+                      <li key={bIdx}>{b}</li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+            </div>
+          ))}
+        </div>
+      </div>
+    );
+  };
+
   const handleGenerate = async () => {
 
     setErrorMessage("");
@@ -1459,6 +1538,20 @@ function App() {
 
       setExtractedResume(rawResume);
 
+      const resolvedMaster = masterResume
+        ? {
+            ...(uploadData.master_resume || {}),
+            ...masterResume,
+            project_bank:
+              Array.isArray(masterResume.project_bank)
+                ? masterResume.project_bank
+                : (uploadData.master_resume?.project_bank || [])
+          }
+        : (uploadData.master_resume || null);
+      if (resolvedMaster) {
+        setMasterResume(resolvedMaster);
+      }
+
       setAppState("ai_analysis");
 
       setStatusMessage(
@@ -1478,7 +1571,9 @@ function App() {
 
           resume_text: rawResume,
 
-          resume_filename: uploadData.resume_filename || (resume ? resume.name : "")
+          resume_filename: uploadData.resume_filename || (resume ? resume.name : ""),
+
+          ...(resolvedMaster ? { master_resume: resolvedMaster } : {})
         })
       });
       const analyzeData = await analyzeRes.json();
@@ -1491,46 +1586,54 @@ function App() {
       setAppState("generating");
 
       setStatusMessage("Finalizing tailored resume format...");
-      const finalTailored = analyzeData.tailored_content;
+      const rawTailored = { ...(analyzeData.resume || analyzeData.tailored_content || {}) };
+      const parsedReport = analyzeData.ats_report || null;
+      const finalTailored = enforceLocks(
+        rawTailored,
+        resolvedMaster || rawTailored.locked_fields
+      );
 
-      if (candidatePhoto) {
-
-        finalTailored.photo = candidatePhoto;
+      if (!finalTailored.ats_mode) {
+        if (candidatePhoto) {
+          finalTailored.photo = candidatePhoto;
+        }
+        if (additionalPhotos.length > 0 && finalTailored.projects) {
+          additionalPhotos.forEach((ap, idx) => {
+            if (idx < finalTailored.projects.length && !finalTailored.projects[idx].image) {
+              finalTailored.projects[idx].image = ap.dataUrl;
+            }
+          });
+        }
       }
 
-      if (additionalPhotos.length > 0 && finalTailored.projects) {
+      const normalizedReport = parsedReport || {
+        match_score: analyzeData.match_score ?? 50,
+        matched_keywords: analyzeData.analysis?.matching_skills || [],
+        missing_skills: analyzeData.analysis?.missing_skills || [],
+        warnings: analyzeData.analysis?.warnings || []
+      };
+      setAtsReport(normalizedReport);
 
-        additionalPhotos.forEach((ap, idx) => {
+      const mergedAnalysis = {
+        ...(analyzeData.analysis || {}),
+        matching_skills: normalizedReport.matched_keywords || analyzeData.analysis?.matching_skills || [],
+        missing_skills: normalizedReport.missing_skills || analyzeData.analysis?.missing_skills || [],
+        warnings: normalizedReport.warnings || analyzeData.analysis?.warnings || []
+      };
 
-          if (idx < finalTailored.projects.length && !finalTailored.projects[idx].image) {
+      setAnalysisData(mergedAnalysis);
+      setSuggestedProjects(
+        Array.isArray(analyzeData.suggested_projects)
+          ? analyzeData.suggested_projects
+          : Array.isArray(analyzeData.analysis?.suggested_projects)
+          ? analyzeData.analysis.suggested_projects
+          : []
+      );
+      setIsOnePageFit(false);
+      setDocumentFontDelta(0);
+      initResumeData(finalTailored);
 
-            finalTailored.projects[idx].image = ap.dataUrl;
-          }
-        });
-      }
-
-      setAnalysisData(analyzeData.analysis);
-
-      setTailoredResume(finalTailored);
-
-      if (analyzeData.single_page_tailored_content) {
-        let sp = { ...analyzeData.single_page_tailored_content };
-        if ((!sp.experience || sp.experience.length === 0) && finalTailored.experience?.length > 0) {
-          sp.experience = finalTailored.experience.slice(0, 3);
-        }
-        if ((!sp.projects || sp.projects.length === 0) && finalTailored.projects?.length > 0) {
-          sp.projects = finalTailored.projects.slice(0, 3);
-        }
-        if ((!sp.skills || Object.keys(sp.skills).length === 0) && finalTailored.skills) {
-          sp.skills = finalTailored.skills;
-        }
-        setSinglePageResume(sp);
-        setSinglePageAdvice(analyzeData.single_page_advice || "");
-      } else if (finalTailored) {
-        setSinglePageResume({ ...finalTailored });
-      }
-
-      setMatchScore(analyzeData.match_score || 50);
+      setMatchScore(normalizedReport.match_score ?? analyzeData.match_score ?? 50);
 
       setAppState("completed");
 
@@ -1552,7 +1655,7 @@ function App() {
         {
           id: Date.now() + 2,
           sender: "ai",
-          text: `🎉 Your 1-Page Resume for "${roleTitle}" is ready! You can type in the box below or paste screenshots to tailor your 1-page resume independently in real time!`,
+          text: `🎉 Your 1-Page Resume for "${roleTitle}" is ready! You can type in the box below or paste screenshots to tailor your resume in real time!`,
           time: genTime
         }
       ]);
@@ -1566,99 +1669,19 @@ function App() {
     }
   };
 
-  // Quick Refresh & Re-Tailor Resume function
-
-  const handleRefreshResume = async () => {
-
-    if (isRefreshing) return;
-
-    if (extractedJd && extractedResume) {
-
-      try {
-
-        setIsRefreshing(true);
-
-        triggerSaveIndicator("🔄 Refreshing AI Resume...");
-        const analyzeRes = await fetch(`${API_BASE}/analyze`, {
-
-          method: "POST",
-
-          headers: { "Content-Type": "application/json" },
-
-          body: JSON.stringify({
-
-            jd_text: extractedJd,
-
-            resume_text: extractedResume,
-
-            resume_filename: resume ? resume.name : "Master_Resume"
-
-          })
-        });
-        const analyzeData = await analyzeRes.json();
-
-        if (!analyzeRes.ok) {
-
-          throw new Error(analyzeData.detail || "AI Refresh failed.");
-        }
-        const finalTailored = analyzeData.tailored_content;
-
-        if (candidatePhoto) {
-
-          finalTailored.photo = candidatePhoto;
-        }
-
-        if (additionalPhotos.length > 0 && finalTailored.projects) {
-
-          additionalPhotos.forEach((ap, idx) => {
-
-            if (idx < finalTailored.projects.length && !finalTailored.projects[idx].image) {
-
-              finalTailored.projects[idx].image = ap.dataUrl;
-            }
-          });
-        }
-
-        setAnalysisData(analyzeData.analysis);
-
-        setTailoredResume(finalTailored);
-
-        setMatchScore(analyzeData.match_score || 50);
-
-        triggerSaveIndicator("✓ Resume Refreshed Successfully!");
-
-        setChatMessages((prev) => [
-
-          ...prev,
-          {
-
-            id: Date.now(),
-
-            sender: "ai",
-
-            text: "🔄 Your resume has been freshly re-tailored with fresh AI bullet points, updated skill alignments, and metrics!",
-
-            time: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })
-          }
-        ]);
-      } catch (err) {
-
-        console.error(err);
-
-        triggerSaveIndicator("⚠️ Refresh failed");
-
-        alert("Failed to refresh resume: " + (err.message || "Unknown error"));
-      } finally {
-
-        setIsRefreshing(false);
-      }
-    } else {
-
-      handleGenerate();
-    }
+  // Refresh Resume (Multi-Page toolbar): ONLY re-layouts resumeData, never regenerates from master resume
+  const handleRefreshResume = () => {
+    if (!resumeData || isRefreshing) return;
+    setIsRefreshing(true);
+    setLayoutVersion((v) => v + 1);
+    requestAnimationFrame(() => {
+      recomputeAllLayouts();
+      triggerSaveIndicator("✓ Layout Refreshed!");
+      setIsRefreshing(false);
+    });
   };
 
-  // Shared helper for Copilot Chat submission (Multi-Page and Single-Page)
+  // Shared helper for Copilot Chat submission (Multi-Page and Single-Page share one resumeData)
   const executeCopilotChatRequest = async ({
     queryText,
     inputValue,
@@ -1668,12 +1691,9 @@ function App() {
     isSubmittingState,
     setIsSubmittingState,
     setMessagesState,
-    targetResume,
-    endpoint,
-    extraPayload = {},
+    mode,
     emptyNotice,
-    successText,
-    onApplyUpdate
+    successText
   }) => {
     const query = (queryText || inputValue).trim();
     const imagesToSend = [...attachedImagesList];
@@ -1693,7 +1713,7 @@ function App() {
     setInputValue("");
     setAttachedImagesList([]);
 
-    if (!targetResume) {
+    if (!resumeData) {
       setTimeout(() => {
         setMessagesState((prev) => [
           ...prev,
@@ -1712,58 +1732,82 @@ function App() {
     setIsSubmittingState(true);
 
     try {
-      const res = await fetch(`${API_BASE}${endpoint}`, {
+      const currentResumePayload = {
+        ...resumeData,
+        ...(candidatePhoto ? { photo: candidatePhoto } : {})
+      };
+      const res = await fetch(`${API_BASE}/copilot-chat`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          resume_content: { ...targetResume, photo: candidatePhoto },
-          instruction: query,
+          currentResume: currentResumePayload,
+          mode,
+          userInstruction: query,
+          master_resume: masterResume || undefined,
           image_data: imagesToSend[0]?.dataUrl || null,
           images_data: imagesToSend.map((img) => img.dataUrl),
-          original_resume_text: extractedResume,
-          jd_text: extractedJd,
-          ...extraPayload
+          jd_text: extractedJd
         })
       });
-      const data = await res.json();
+
+      let data = null;
+      try {
+        data = await res.json();
+      } catch {
+        throw new Error("The AI service returned an unreadable response. Please try again.");
+      }
 
       if (!res.ok) {
-        throw new Error(data.detail || "Failed to update resume.");
+        throw new Error(data?.detail || "Could not apply your instruction. Please try again.");
       }
 
-      if (data.updated_content) {
-        const updated = data.updated_content;
-        if (updated.photo) {
-          setCandidatePhoto(updated.photo);
-        } else if (candidatePhoto && !query.toLowerCase().includes("remove photo")) {
-          updated.photo = candidatePhoto;
-        }
-        onApplyUpdate(updated);
+      const rawUpdated = data?.updated_resume || data?.updated_content;
+      const sectionErr = validateResumeSections(resumeData, rawUpdated);
+      if (sectionErr) {
+        throw new Error(`Invalid resume update from AI (${sectionErr}). Your current resume was kept unchanged.`);
       }
 
-      const appliedChanges = data.changes || [
-        `Updated resume according to: "${query || "attached image(s)"}"`
-      ];
+      const updated = enforceLocks(
+        rawUpdated,
+        masterResume || resumeData?.locked_fields,
+        query
+      );
+
+      if (updated.photo) {
+        setCandidatePhoto(updated.photo);
+      } else if (query.toLowerCase().includes("remove photo")) {
+        setCandidatePhoto(null);
+      } else if (candidatePhoto) {
+        updated.photo = candidatePhoto;
+      }
+
+      setResumeDataWithHistory(updated);
+      setLayoutVersion((v) => v + 1);
+      notifyAllBanners("✓ Updated via AI Copilot");
+
+      const appliedChanges = Array.isArray(data.changes) && data.changes.length > 0
+        ? data.changes
+        : [`Updated resume according to: "${query || "attached image(s)"}"`];
 
       setMessagesState((prev) => [
         ...prev,
         {
           id: Date.now() + 1,
           sender: "ai",
-          text: successText,
+          text: data.assistant_message || successText,
           changes: appliedChanges,
           extractedText: data.image_extracted_text || null,
           time: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })
         }
       ]);
     } catch (err) {
-      console.error(err);
+      console.error("Copilot chat error:", err);
       setMessagesState((prev) => [
         ...prev,
         {
           id: Date.now() + 1,
           sender: "ai",
-          text: `Update failed: ${err.message}`,
+          text: err.message || "Something went wrong while updating the resume. Please try again.",
           isError: true,
           time: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })
         }
@@ -1784,15 +1828,10 @@ function App() {
       isSubmittingState: isChatSubmitting,
       setIsSubmittingState: setIsChatSubmitting,
       setMessagesState: setChatMessages,
-      targetResume: tailoredResume,
-      endpoint: "/edit-resume",
+      mode: "multi",
       emptyNotice:
         "Please generate your initial tailored resume above first. Then whatever problem you type or screenshot you upload/paste here will directly update your resume in real time!",
-      successText: "✓ Resume updated successfully based on your problem & photo(s)!",
-      onApplyUpdate: (updated) => {
-        setTailoredResume(updated);
-        setSinglePageResume((prev) => prev || updated);
-      }
+      successText: "✓ Resume updated successfully!"
     });
 
   // 1-Page Resume Copilot Chat Submit
@@ -1806,140 +1845,38 @@ function App() {
       isSubmittingState: isSinglePageChatSubmitting,
       setIsSubmittingState: setIsSinglePageChatSubmitting,
       setMessagesState: setSinglePageChatMessages,
-      targetResume: singlePageResume || tailoredResume,
-      endpoint: "/edit-single-page-resume",
-      extraPayload: { base_tailored_resume: tailoredResume },
+      mode: "single",
       emptyNotice:
-        "Please generate your 1-page resume first. Then whatever problem you type or screenshot you upload/paste here will directly update your 1-page resume in real time!",
-      successText: "✓ 1-Page Resume updated successfully based on your query & photo(s)!",
-      onApplyUpdate: (updated) => {
-        setSinglePageResumeWithHistory(updated);
-      }
+        "Please generate your resume first. Then whatever problem you type or screenshot you upload/paste here will directly update your resume in real time!",
+      successText: "✓ Resume updated successfully!"
     });
 
-  // Toggle 1-Page Fit mode for Tailored Resume (Section 02)
-  const handleToggleTailoredSinglePage = async () => {
-
-    if (!tailoredResume) return;
-    const isCurrently1Page = Boolean(tailoredResume.single_page || tailoredResume.compact_layout);
-
-    if (isCurrently1Page) {
-
-      setTailoredResume({
-
-        ...tailoredResume,
-
-        single_page: false,
-
-        compact_layout: false
-
-      });
-
-      triggerSaveIndicator("Switched to Multi-Page View");
-    } else {
-
-      triggerSaveIndicator("⏳ AI condensing content to fit 1 page...");
-
-      try {
-        const res = await fetch(`${API_BASE}/edit-tailored-resume`, {
-
-          method: "POST",
-
-          headers: { "Content-Type": "application/json" },
-
-          body: JSON.stringify({
-
-            resume_content: tailoredResume,
-
-            instruction: "Condense and fit resume strictly onto 1 page A4 (matching single-page resume layout)",
-
-            original_resume_text: extractedResume,
-
-            jd_text: extractedJd
-
-          })
-        });
-        const data = await res.json();
-
-        if (res.ok && data.updated_resume) {
-
-          setTailoredResume({
-
-            ...data.updated_resume,
-
-            single_page: true,
-
-            compact_layout: true
-
-          });
-
-          triggerSaveIndicator("✓ Fitted to Standard A4 • 1 Page!");
-
-          setChatMessages((prev) => [
-
-            ...prev,
-            {
-
-              id: Date.now(),
-
-              sender: "ai",
-
-              text: "📄 Successfully optimized your resume to fit strictly on 1 Standard A4 page! All internship titles and companies are preserved intact with concise high-impact bullets.",
-
-              time: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
-
-              changes: ["Enforced strict 1-page A4 density", "Preserved authentic internship companies & roles"]
-
-            }
-          ]);
-        } else {
-
-          setTailoredResume({
-
-            ...tailoredResume,
-
-            single_page: true,
-
-            compact_layout: true
-
-          });
-
-          triggerSaveIndicator("✓ 1-Page Fit Mode Enabled");
-        }
-      } catch {
-
-        setTailoredResume({
-
-          ...tailoredResume,
-
-          single_page: true,
-
-          compact_layout: true
-
-        });
-
-        triggerSaveIndicator("✓ 1-Page Fit Mode Enabled");
-      }
-    }
+  // Toggle 1-Page Fit mode for Tailored Resume (Section 02): ONLY re-layouts resumeData
+  const handleToggleTailoredSinglePage = () => {
+    if (!resumeData) return;
+    setIsOnePageFit((prev) => {
+      const next = !prev;
+      setLayoutVersion((v) => v + 1);
+      triggerSaveIndicator(next ? "✓ 1-Page Fit: ON (Layout Only)" : "Switched to Multi-Page View");
+      return next;
+    });
   };
   const handleDownload = async () => {
 
-    if (!tailoredResume) return;
+    if (!resumeData) return;
 
     setIsDownloading(true);
 
     try {
       const payload = {
-
-        ...tailoredResume,
-
-        photo: candidatePhoto,
-
+        ...resumeData,
+        ats_mode: true,
+        include_photo: includePhotoInExport,
+        photo: includePhotoInExport ? candidatePhoto : null,
+        job_title: resumeData.job_title || analysisData?.job_title || "",
         font_family: resumeFont || "",
-
-        single_page: Boolean(tailoredResume?.single_page || tailoredResume?.compact_layout),
-
-        compact_layout: Boolean(tailoredResume?.single_page || tailoredResume?.compact_layout)
+        single_page: isOnePageFit,
+        compact_layout: isOnePageFit
       };
       const res = await fetch(`${API_BASE}/download-docx`, {
 
@@ -1964,15 +1901,7 @@ function App() {
       const a = document.createElement("a");
 
       a.href = url;
-      const safeName = (tailoredResume.name || "Tailored_Resume").replace(
-
-        /[^a-zA-Z0-9_-]/g,
-
-        "_"
-
-      );
-
-      a.download = `${safeName}_Tailored_Resume.docx`;
+      a.download = buildAtsFilename(resumeData, analysisData, "docx");
 
       document.body.appendChild(a);
 
@@ -1991,22 +1920,20 @@ function App() {
   };
   const handleDownloadPdf = async () => {
 
-    if (!tailoredResume) return;
+    if (!resumeData) return;
 
     setIsDownloadingPdf(true);
 
     try {
       const payload = {
-
-        ...tailoredResume,
-
-        photo: candidatePhoto,
-
+        ...resumeData,
+        ats_mode: true,
+        include_photo: includePhotoInExport,
+        photo: includePhotoInExport ? candidatePhoto : null,
+        job_title: resumeData.job_title || analysisData?.job_title || "",
         font_family: resumeFont || "",
-
-        single_page: Boolean(tailoredResume?.single_page || tailoredResume?.compact_layout),
-
-        compact_layout: Boolean(tailoredResume?.single_page || tailoredResume?.compact_layout)
+        single_page: isOnePageFit,
+        compact_layout: isOnePageFit
       };
       const res = await fetch(`${API_BASE}/download-pdf`, {
 
@@ -2031,15 +1958,7 @@ function App() {
       const a = document.createElement("a");
 
       a.href = url;
-      const safeName = (tailoredResume.name || "Tailored_Resume").replace(
-
-        /[^a-zA-Z0-9_-]/g,
-
-        "_"
-
-      );
-
-      a.download = `${safeName}_Tailored_Resume.pdf`;
+      a.download = buildAtsFilename(resumeData, analysisData, "pdf");
 
       document.body.appendChild(a);
 
@@ -2258,12 +2177,8 @@ function App() {
                 accept=".pdf,.docx"
 
                 onChange={(e) => {
-
                   if (e.target.files && e.target.files[0]) {
-
-                    setResume(e.target.files[0]);
-
-                    setErrorMessage("");
+                    handleMasterResumeFileSelect(e.target.files[0]);
                   }
                 }}
 
@@ -2459,6 +2374,109 @@ function App() {
                 )}
               </div>
             </div>
+            {/* Editable Project Bank (parsed from Master Resume) */}
+            <div className="project-bank-container">
+              <div className="project-bank-header">
+                <div>
+                  <strong>
+                    🗂️ Project Bank ({Array.isArray(masterResume?.project_bank) ? masterResume.project_bank.length : 0})
+                  </strong>
+                  <p className="photo-hint-text">
+                    {isParsingMaster
+                      ? "Parsing projects from your Master Resume..."
+                      : "Edit title, stack, description, bullets, or link before tailoring."}
+                  </p>
+                </div>
+                <div style={{ display: "flex", gap: "6px", alignItems: "center" }}>
+                  <button
+                    type="button"
+                    className="photo-action-btn replace-btn"
+                    onClick={addProjectBankItem}
+                    disabled={isProcessing}
+                  >
+                    + Add Project
+                  </button>
+                  {(masterResume?.project_bank?.length || 0) > 0 && (
+                    <button
+                      type="button"
+                      className="photo-action-btn"
+                      onClick={() => setIsProjectBankExpanded((v) => !v)}
+                    >
+                      {isProjectBankExpanded ? "Hide" : "Edit"}
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {isProjectBankExpanded && Array.isArray(masterResume?.project_bank) && masterResume.project_bank.length > 0 && (
+                <div className="project-bank-list">
+                  {masterResume.project_bank.map((proj, idx) => (
+                    <div key={idx} className="project-bank-item">
+                      <div className="project-bank-item-top">
+                        <span className="proj-num">#{idx + 1}</span>
+                        <input
+                          type="text"
+                          className="pb-input pb-title-input"
+                          placeholder="Project Title"
+                          value={proj.title || ""}
+                          onChange={(e) => updateProjectBankItem(idx, "title", e.target.value)}
+                          disabled={isProcessing}
+                        />
+                        <button
+                          type="button"
+                          className="photo-action-btn remove-btn"
+                          onClick={() => removeProjectBankItem(idx)}
+                          disabled={isProcessing}
+                          title="Remove project from Project Bank"
+                        >
+                          Remove
+                        </button>
+                      </div>
+                      <div className="project-bank-row-two">
+                        <input
+                          type="text"
+                          className="pb-input"
+                          placeholder="Tech Stack (e.g. Python, FastAPI, PostgreSQL)"
+                          value={proj.stack || ""}
+                          onChange={(e) => updateProjectBankItem(idx, "stack", e.target.value)}
+                          disabled={isProcessing}
+                        />
+                        <input
+                          type="text"
+                          className="pb-input"
+                          placeholder="Link (e.g. https://github.com/...)"
+                          value={proj.link || ""}
+                          onChange={(e) => updateProjectBankItem(idx, "link", e.target.value)}
+                          disabled={isProcessing}
+                        />
+                      </div>
+                      <input
+                        type="text"
+                        className="pb-input"
+                        placeholder="Short Description"
+                        value={proj.description || ""}
+                        onChange={(e) => updateProjectBankItem(idx, "description", e.target.value)}
+                        disabled={isProcessing}
+                      />
+                      <textarea
+                        className="pb-textarea"
+                        rows={2}
+                        placeholder="Bullets (one bullet per line)"
+                        value={Array.isArray(proj.bullets) ? proj.bullets.join("\n") : ""}
+                        onChange={(e) =>
+                          updateProjectBankItem(
+                            idx,
+                            "bullets",
+                            e.target.value.split("\n")
+                          )
+                        }
+                        disabled={isProcessing}
+                      />
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
             <div className="resume-notice">
               <small>
 
@@ -2621,7 +2639,7 @@ function App() {
         {/* ======================================================== */}
         {/* RESULTS DASHBOARD (Visible when appState === 'completed') */}
         {/* ======================================================== */}
-        {appState === "completed" && analysisData && tailoredResume && (
+        {appState === "completed" && analysisData && resumeData && (
           <div className="results-dashboard">
             {/* Top Toolbar: Quick Download & Summary */}
             <div className="results-header-bar">
@@ -2739,192 +2757,6 @@ function App() {
                 </div>
               </div>
             </section>
-            {/* SECTION 2: WHAT CHANGED (AI TAILORING CHANGELOG) */}
-            <section className="dashboard-section changelog-section">
-              <div className="section-title-wrap changelog-header-wrap">
-                <div className="section-title-left">
-                  <span className="section-num">02</span>
-                  <h3>What Changed in Your Resume (AI Changelog)</h3>
-                </div>
-                <span className="changelog-status-pill">
-
-                  ✨ Real-Life Production Transformations
-
-                </span>
-              </div>
-              <p className="section-intro-text">
-
-                Overview of transformations applied to match the target job requirements:
-
-              </p>
-              <div className="changelog-grid">
-                {/* 1. Transformed Projects Breakdown */}
-                <div className="changelog-card projects-changelog-card">
-                  <div className="card-top-header">
-                    <span className="card-icon">🚀</span>
-                    <h4>Transformed Projects (Target Tech & Databases)</h4>
-                  </div>
-                  <div className="transforms-list">
-                    {tailoredResume.projects?.map((proj, pIdx) => (
-                      <div key={pIdx} className="project-transform-item">
-                        <div className="proj-title-row">
-                          <span className="proj-num">#{pIdx + 1}</span>
-                          <strong>{proj.name || proj.title}</strong>
-                        </div>
-                        {/* Stack Migration Pill */}
-                        <div className="migration-pill">
-                          <span className="pill-from">
-                            {proj.original_tech || "Java / Legacy Stack"}
-                          </span>
-                          <span className="pill-arrow">➔</span>
-                          <span className="pill-to">
-
-                            ⚡ {proj.technologies}
-                          </span>
-                        </div>
-                        {/* Database & Notes */}
-                        <div className="proj-details-box">
-                          {proj.database_used && (
-                            <div className="db-line">
-                              <strong>Database:</strong>{" "}
-                              <span className="db-badge">
-
-                                🗄️ {Array.isArray(proj.database_used) ? proj.database_used.join(", ") : proj.database_used}
-                              </span>
-                            </div>
-                          )}
-                          <p className="proj-transform-desc">
-
-                            💡{" "}
-                            {proj.transformation_note ||
-
-                              "Adapted architecture, API contracts, and database query optimization to match JD requirements."}
-                          </p>
-                        </div>
-                      </div>
-                    ))}
-                  </div>
-                </div>
-                {/* 2. Certifications & Summary Changes */}
-                <div className="changelog-card side-changelog-card">
-                  {/* Certifications Aligned */}
-                  <div className="side-block">
-                    <div className="card-top-header">
-                      <span className="card-icon">📜</span>
-                      <h4>Certifications Aligned with JD</h4>
-                    </div>
-                    <ul className="certs-aligned-list">
-                      {tailoredResume.certifications?.map((cert, cIdx) => (
-                        <li key={cIdx}>
-                          <span className="check-icon">✓</span>
-                          <span>{cert}</span>
-                        </li>
-                      ))}
-                    </ul>
-                  </div>
-                  {/* Summary of AI Adjustments */}
-                  <div className="side-block">
-                    <div className="card-top-header">
-                      <span className="card-icon">📝</span>
-                      <h4>Modifications Applied</h4>
-                    </div>
-                    <ul className="changes-bullets-list">
-                      {(
-
-                        analysisData.tailoring_changelog ||
-
-                        tailoredResume.tailoring_metadata?.changes_applied || [
-
-                          "Transformed projects to target language and database",
-
-                          "Added production-level API and database optimization bullets",
-
-                          "Aligned credentials with JD certification requirements",
-
-                          "Infused high-priority ATS keywords throughout"
-
-                        ]
-
-                      ).map((item, chIdx) => (
-                        <li key={chIdx}>{item}</li>
-                      ))}
-                    </ul>
-                  </div>
-                </div>
-              </div>
-            </section>
-            {/* SECTION 3: RESUME MATCH SCORE */}
-            <section className="dashboard-section resume-match-section">
-              <div className="section-title-wrap">
-                <span className="section-num">03</span>
-                <h3>Resume Match Score</h3>
-              </div>
-              <div className="match-overview">
-                {/* Match Score Gauge */}
-                <div className="match-gauge-card">
-                  <div className="gauge-circle">
-                    <span className="gauge-number">{matchScore}%</span>
-                    <span className="gauge-label">Match Score</span>
-                  </div>
-                  <p className="gauge-caption">
-
-                    Based on verified matching criteria.
-
-                  </p>
-                  <small className="ats-disclaimer">
-
-                    Calculated from target competencies matched against the JD requirements.
-
-                  </small>
-                </div>
-                {/* Matching vs Missing Skills Breakdown */}
-                <div className="match-details">
-                  <div className="match-column">
-                    <div className="column-header matched-header">
-                      <span className="badge-icon">✓</span>
-                      <h4>
-
-                        Matching Skills ({analysisData.matching_skills?.length || 0})
-                      </h4>
-                    </div>
-                    <p className="column-desc">
-
-                      Skills explicitly aligned with JD criteria:
-
-                    </p>
-                    <div className="chip-group">
-                      {analysisData.matching_skills?.map((skill, idx) => (
-                        <span key={idx} className="chip chip-match">
-
-                          ✓ {skill}
-                        </span>
-                      ))}
-                    </div>
-                  </div>
-                  <div className="match-column">
-                    <div className="column-header missing-header">
-                      <span className="badge-icon">!</span>
-                      <h4>
-
-                        Remaining Preferred Skills ({analysisData.missing_skills?.length || 0})
-                      </h4>
-                    </div>
-                    <p className="column-desc">
-
-                      Additional nice-to-have criteria from the job posting:
-
-                    </p>
-                    <div className="chip-group">
-                      {analysisData.missing_skills?.map((skill, idx) => (
-                        <span key={idx} className="chip chip-missing">
-                          {skill}
-                        </span>
-                      ))}
-                    </div>
-                  </div>
-                </div>
-              </div>
-            </section>
             {/* SECTION 4: AI CHATBOX COPILOT (MULTI-PAGE RESUME) */}
             <ResumeCopilotChat
               title="AI Resume Copilot Chat"
@@ -2971,7 +2803,7 @@ function App() {
 
                     className={`page-indicator-badge ${
 
-                      (estimatedPages === 1 || tailoredResume?.single_page || tailoredResume?.compact_layout)
+                      (estimatedPages === 1 || isOnePageFit)
 
                         ? "badge-single"
 
@@ -2982,7 +2814,7 @@ function App() {
                   >
                     <span className="page-badge-dot"></span>
                     <span className="page-badge-text">
-                      {(estimatedPages === 1 || tailoredResume?.single_page || tailoredResume?.compact_layout)
+                      {(estimatedPages === 1 || isOnePageFit)
 
                         ? "Standard A4 • 1 Page"
 
@@ -3024,16 +2856,16 @@ function App() {
 
                     type="button"
 
-                    className={`btn-word-toggle ${(tailoredResume?.single_page || tailoredResume?.compact_layout) ? "active" : ""}`}
+                    className={`btn-word-toggle ${isOnePageFit ? "active" : ""}`}
 
                     onClick={handleToggleTailoredSinglePage}
 
                     title="Fit content strictly to 1 page A4 matching single-page resume layout"
 
-                    style={(tailoredResume?.single_page || tailoredResume?.compact_layout) ? { background: "#166534", color: "#ffffff", borderColor: "#166534" } : {}}
+                    style={isOnePageFit ? { background: "#166534", color: "#ffffff", borderColor: "#166534" } : {}}
 
                   >
-                    {(tailoredResume?.single_page || tailoredResume?.compact_layout) ? "✓ 1-Page Fit: ON" : "📄 Fit to 1 Page"}
+                    {isOnePageFit ? "✓ 1-Page Fit: ON" : "📄 Fit to 1 Page"}
                   </button>
                   {saveIndicator && (
                     <span className="word-save-pill animate-fade">
@@ -3069,17 +2901,11 @@ function App() {
                     title="Change Font of Selected Text (or Whole Document)"
 
                   >
-                    <option value="">🔤 Font: Default</option>
+                    <option value="">Font: Arial (Default)</option>
+                    <option value="Arial, sans-serif">Arial</option>
                     <option value="Calibri, sans-serif">Calibri</option>
                     <option value="'Times New Roman', serif">Times New Roman</option>
-                    <option value="Arial, sans-serif">Arial</option>
                     <option value="Georgia, serif">Georgia</option>
-                    <option value="Garamond, serif">Garamond</option>
-                    <option value="'Inter', sans-serif">Inter</option>
-                    <option value="'Roboto', sans-serif">Roboto</option>
-                    <option value="Cambria, serif">Cambria</option>
-                    <option value="'Trebuchet MS', sans-serif">Trebuchet MS</option>
-                    <option value="Verdana, sans-serif">Verdana</option>
                   </select>
                   <div className="banner-size-btn-group" title="Highlight any text in resume to increase/decrease its size">
                     <button
@@ -3154,13 +2980,14 @@ function App() {
                   </button>
                 </div>
               </div>
+              <div className="preview-with-ats-layout">
               <div className="resume-viewport">
                 <ResumeSectionErrorBoundary>
                 <div
 
                   className={`resume-paper ${
 
-                    tailoredResume?.compact_layout || tailoredResume?.single_page
+                    isOnePageFit
 
                       ? "compact-1page"
 
@@ -3176,7 +3003,10 @@ function App() {
 
                   style={{
 
-                    ...(resumeFont ? { fontFamily: resumeFont } : {})
+                    ...(resumeFont ? { fontFamily: resumeFont } : {}),
+                    ...(documentFontDelta !== 0
+                      ? { zoom: Math.max(0.75, Math.min(1.25, 1 + documentFontDelta * 0.04)) }
+                      : {})
                   }}
 
                 >
@@ -3194,15 +3024,15 @@ function App() {
                       <span className="page-boundary-tag">{pb.label}</span>
                     </div>
                   ))}
-                  {/* Header: Clean Classic Layout with Optional Photo */}
-                  <div className={`resume-paper-header ${candidatePhoto ? "has-photo" : ""}`}>
-                    {candidatePhoto && (
+                  {/* Header: Clean Single-Column ATS Layout */}
+                  <div className={`resume-paper-header ${includePhotoInExport && candidatePhoto ? "has-photo" : ""}`}>
+                    {includePhotoInExport && candidatePhoto && (
                       <div className="candidate-photo-wrapper">
                         <img
 
                           src={candidatePhoto}
 
-                          alt={tailoredResume.name || "Candidate Photo"}
+                          alt={resumeData.name || "Candidate Photo"}
 
                           className="candidate-header-avatar"
 
@@ -3213,19 +3043,18 @@ function App() {
                       <EditableResumeText
                         as="h2"
                         className={`candidate-name ${isWordMode ? "word-editable" : ""}`}
-                        value={formatCandidateName(tailoredResume.name)}
+                        value={formatCandidateName(resumeData.name)}
                         editable={isWordMode}
                         onCommit={(val) => updateField("name", val)}
                         title={isWordMode ? "Click to edit candidate name" : ""}
                       />
                       <div className="candidate-contact">
                         {(() => {
-                          const contactObj = getNormalizedContact(tailoredResume.contact);
+                          const contactObj = getNormalizedContact(resumeData.contact);
                           const items = [];
                           if (contactObj.email) {
                             items.push(
                               <span key="email" className="contact-field-item">
-                                <span className="contact-icon">✉</span>
                                 <EditableResumeText
                                   as="span"
                                   className={`contact-val ${isWordMode ? "word-editable" : ""}`}
@@ -3240,7 +3069,6 @@ function App() {
                           if (contactObj.phone) {
                             items.push(
                               <span key="phone" className="contact-field-item">
-                                <span className="contact-icon">📱</span>
                                 <EditableResumeText
                                   as="span"
                                   className={`contact-val ${isWordMode ? "word-editable" : ""}`}
@@ -3255,7 +3083,6 @@ function App() {
                           if (contactObj.location) {
                             items.push(
                               <span key="location" className="contact-field-item">
-                                <span className="contact-icon">📍</span>
                                 <EditableResumeText
                                   as="span"
                                   className={`contact-val ${isWordMode ? "word-editable" : ""}`}
@@ -3277,8 +3104,7 @@ function App() {
                                 className="contact-link"
                                 title="Open LinkedIn Profile"
                               >
-                                <span className="contact-icon">🔗</span>
-                                <EditableResumeText as="span" className="contact-val" value="LinkedIn" editable={false} />
+                                <EditableResumeText as="span" className="contact-val" value={formatContactUrlDisplay(contactObj.linkedin)} editable={false} />
                               </a>
                             );
                           }
@@ -3292,8 +3118,7 @@ function App() {
                                 className="contact-link"
                                 title="Open GitHub Profile"
                               >
-                                <span className="contact-icon">💻</span>
-                                <EditableResumeText as="span" className="contact-val" value="GitHub" editable={false} />
+                                <EditableResumeText as="span" className="contact-val" value={formatContactUrlDisplay(contactObj.github)} editable={false} />
                               </a>
                             );
                           }
@@ -3307,46 +3132,74 @@ function App() {
                       </div>
                     </div>
                   </div>
-                  {/* Professional Summary */}
+                  {/* Summary */}
                   <div className="resume-paper-block">
-                    <EditableResumeText as="h4" className="resume-sec-title" value="SUMMARY" editable={false} />
+                    <EditableResumeText as="h4" className="resume-sec-title" value="Summary" editable={false} />
                     <EditableResumeText
                       as="p"
                       className={`resume-summary-text ${isWordMode ? "word-editable" : ""}`}
-                      value={tailoredResume.summary}
+                      value={resumeData.summary}
                       editable={isWordMode}
                       onCommit={(val) => updateField("summary", val)}
                       title={isWordMode ? "Click to edit summary directly" : ""}
                     />
                   </div>
-                  {/* Core Skills */}
+                  {/* Skills */}
                   <div className="resume-paper-block">
-                    <EditableResumeText as="h4" className="resume-sec-title" value="CORE SKILLS & TECHNOLOGIES" editable={false} />
+                    <EditableResumeText as="h4" className="resume-sec-title" value="Skills" editable={false} />
                     <div className="resume-skills-block">
-                      {Array.isArray(tailoredResume.skills) ? (
-                        <div className="resume-skill-row">
-                          <EditableResumeText as="strong" value="Technical Competencies: " editable={false} />
-                          <EditableResumeText
-                            as="span"
-                            className={isWordMode ? "word-editable" : ""}
-                            value={tailoredResume.skills.join(", ")}
-                            editable={isWordMode}
-                            onCommit={(val) => updateField("skills", val.split(",").map((s) => s.trim()).filter(Boolean))}
-                            title={isWordMode ? "Click to edit skills list" : ""}
-                          />
-                        </div>
-                      ) : tailoredResume.skills && typeof tailoredResume.skills === "object" ? (
-                        Object.entries(tailoredResume.skills).map(([cat, list]) => {
+                      {Array.isArray(resumeData.skills) ? (
+                        resumeData.skills.some((s) => s && typeof s === "object" && "category" in s) ? (
+                          resumeData.skills.slice(0, 12).map((sec, sIdx) => {
+                            if (!sec || !sec.category || !Array.isArray(sec.items) || sec.items.length === 0) {
+                              return null;
+                            }
+                            return (
+                              <div key={`${sec.category}-${sIdx}`} className="resume-skill-row">
+                                <EditableResumeText
+                                  as="strong"
+                                  className={isWordMode ? "word-editable" : ""}
+                                  value={`${sec.category}: `}
+                                  editable={isWordMode}
+                                  onCommit={(val) => updateSkillCategory(sec.category, null, val)}
+                                  title={isWordMode ? "Click to edit skill category name" : ""}
+                                />
+                                <EditableResumeText
+                                  as="span"
+                                  className={isWordMode ? "word-editable" : ""}
+                                  value={sec.items.join(", ")}
+                                  editable={isWordMode}
+                                  onCommit={(val) => updateSkillCategory(sec.category, val)}
+                                  title={isWordMode ? `Click to edit ${sec.category}` : ""}
+                                />
+                              </div>
+                            );
+                          })
+                        ) : (
+                          <div className="resume-skill-row">
+                            <EditableResumeText as="strong" value="Skills: " editable={false} />
+                            <EditableResumeText
+                              as="span"
+                              className={isWordMode ? "word-editable" : ""}
+                              value={resumeData.skills.join(", ")}
+                              editable={isWordMode}
+                              onCommit={(val) => updateField("skills", val.split(",").map((s) => s.trim()).filter(Boolean))}
+                              title={isWordMode ? "Click to edit skills list" : ""}
+                            />
+                          </div>
+                        )
+                      ) : resumeData.skills && typeof resumeData.skills === "object" ? (
+                        Object.entries(resumeData.skills).map(([cat, list]) => {
                           if (
                             cat === "missing_from_resume" ||
+                            cat === "matching_with_jd" ||
+                            cat === "targeted_jd_stack" ||
+                            cat === "Targeted JD Stack" ||
                             !list ||
                             list.length === 0
                           )
                             return null;
-                          const label =
-                            cat === "matching_with_jd"
-                              ? "Targeted Expertise"
-                              : cat.replace("_", " ").toUpperCase();
+                          const label = cat.replace(/_/g, " ");
                           return (
                             <div key={cat} className="resume-skill-row">
                               <EditableResumeText as="strong" value={`${label}: `} editable={false} />
@@ -3362,15 +3215,15 @@ function App() {
                           );
                         })
                       ) : (
-                        <EditableResumeText as="p" value={String(tailoredResume.skills || "")} editable={false} />
+                        <EditableResumeText as="p" value={String(resumeData.skills || "")} editable={false} />
                       )}
                     </div>
                   </div>
-                  {/* Professional Experience */}
-                  {safeArray(tailoredResume.experience).length > 0 && (
+                  {/* Experience */}
+                  {safeArray(resumeData.experience).length > 0 && (
                     <div className="resume-paper-block">
-                      <EditableResumeText as="h4" className="resume-sec-title" value="EXPERIENCE" editable={false} />
-                      {safeArray(tailoredResume.experience).map((job, idx) => (
+                      <EditableResumeText as="h4" className="resume-sec-title" value="Experience" editable={false} />
+                      {safeArray(resumeData.experience).map((job, idx) => (
                         <div key={idx} className="resume-exp-item">
                           <div className="exp-line-header">
                             <div className="exp-title-company-wrap">
@@ -3415,22 +3268,23 @@ function App() {
                           </div>
                           <ul className="exp-bullets">
                             {safeArray(job.bullets)
-                              .filter((b) => b && (typeof b === "string" ? cleanBulletText(b).length > 0 : true))
-                              .map((b, bIdx) => (
-                              <li key={bIdx} className="word-bullet-item">
+                              .map((b, origIdx) => ({ b, origIdx }))
+                              .filter(({ b }) => b && (typeof b === "string" ? cleanBulletText(b).length > 0 : true))
+                              .map(({ b, origIdx }) => (
+                              <li key={origIdx} className="word-bullet-item">
                                 <EditableResumeText
                                   as="span"
                                   className={`bullet-text ${isWordMode ? "word-editable" : ""}`}
                                   value={cleanBulletText(b)}
                                   editable={isWordMode}
-                                  onCommit={(val) => updateExpBullet(idx, bIdx, val)}
+                                  onCommit={(val) => updateExpBullet(idx, origIdx, val)}
                                   title={isWordMode ? "Click to edit bullet" : ""}
                                 />
                                 {isWordMode && (
                                   <button
                                     type="button"
                                     className="btn-delete-bullet"
-                                    onClick={() => deleteExpBullet(idx, bIdx)}
+                                    onClick={() => deleteExpBullet(idx, origIdx)}
                                     title="Delete this bullet point"
                                   >
                                     ✕
@@ -3443,11 +3297,11 @@ function App() {
                       ))}
                     </div>
                   )}
-                  {/* Key Projects */}
-                  {safeArray(tailoredResume.projects).length > 0 && (
+                  {/* Projects */}
+                  {safeArray(resumeData.projects).length > 0 && (
                     <div className="resume-paper-block">
-                      <EditableResumeText as="h4" className="resume-sec-title" value="KEY PROJECTS" editable={false} />
-                      {safeArray(tailoredResume.projects).map((proj, idx) => (
+                      <EditableResumeText as="h4" className="resume-sec-title" value="Projects" editable={false} />
+                      {safeArray(resumeData.projects).map((proj, idx) => (
                         <div key={idx} className="resume-proj-item">
                           <div className="proj-line-header">
                             <EditableResumeText
@@ -3500,22 +3354,23 @@ function App() {
                           )}
                           <ul className="proj-bullets">
                             {safeArray(proj.bullets)
-                              .filter((b) => b && (typeof b === "string" ? cleanBulletText(b).length > 0 : true))
-                              .map((b, bIdx) => (
-                              <li key={bIdx} className="word-bullet-item">
+                              .map((b, origIdx) => ({ b, origIdx }))
+                              .filter(({ b }) => b && (typeof b === "string" ? cleanBulletText(b).length > 0 : true))
+                              .map(({ b, origIdx }) => (
+                              <li key={origIdx} className="word-bullet-item">
                                 <EditableResumeText
                                   as="span"
                                   className={`bullet-text ${isWordMode ? "word-editable" : ""}`}
                                   value={cleanBulletText(b)}
                                   editable={isWordMode}
-                                  onCommit={(val) => updateProjBullet(idx, bIdx, val)}
+                                  onCommit={(val) => updateProjBullet(idx, origIdx, val)}
                                   title={isWordMode ? "Click to edit project bullet" : ""}
                                 />
                                 {isWordMode && (
                                   <button
                                     type="button"
                                     className="btn-delete-bullet"
-                                    onClick={() => deleteProjBullet(idx, bIdx)}
+                                    onClick={() => deleteProjBullet(idx, origIdx)}
                                     title="Delete this bullet point"
                                   >
                                     ✕
@@ -3529,10 +3384,10 @@ function App() {
                     </div>
                   )}
                   {/* Education */}
-                  {safeArray(tailoredResume.education).length > 0 && (
+                  {safeArray(resumeData.education).length > 0 && (
                     <div className="resume-paper-block">
-                      <EditableResumeText as="h4" className="resume-sec-title" value="EDUCATION" editable={false} />
-                      {safeArray(tailoredResume.education).map((rawEdu, idx) => {
+                      <EditableResumeText as="h4" className="resume-sec-title" value="Education" editable={false} />
+                      {safeArray(resumeData.education).map((rawEdu, idx) => {
                         const edu = formatEducationItem(rawEdu);
                         return (
                           <div key={idx} className="resume-edu-item">
@@ -3572,11 +3427,11 @@ function App() {
                     </div>
                   )}
                   {/* Certifications */}
-                  {safeArray(tailoredResume.certifications).length > 0 && (
+                  {safeArray(resumeData.certifications).length > 0 && (
                     <div className="resume-paper-block">
-                      <EditableResumeText as="h4" className="resume-sec-title" value="CERTIFICATIONS" editable={false} />
+                      <EditableResumeText as="h4" className="resume-sec-title" value="Certifications" editable={false} />
                       <ul className="cert-list">
-                        {safeArray(tailoredResume.certifications).map((cert, idx) => (
+                        {safeArray(resumeData.certifications).map((cert, idx) => (
                           <li key={idx} className="word-bullet-item">
                             <EditableResumeText
                               as="span"
@@ -3594,6 +3449,9 @@ function App() {
                 </div>
                 </ResumeSectionErrorBoundary>
               </div>
+              {renderAtsReportSidebar()}
+              </div>
+              {renderSuggestedProjectsPanel()}
             </section>
             {/* SECTION 5: DOWNLOAD */}
             <section className="dashboard-section download-section">
@@ -3605,10 +3463,18 @@ function App() {
                 <div className="download-info">
                   <h4>Ready for Job Application</h4>
                   <p>
-
-                    Download your tailored resume in Microsoft Word (.docx) or PDF (.pdf) format. Clean, professionally formatted, and 100% ATS-compliant with photo ready to submit to recruiters!
-
+                    Download your ATS-safe resume in Microsoft Word (.docx) or text-selectable PDF (.pdf) format. Single-column, standard typography, real bullets, and clean metadata ready for Workday, Greenhouse, Lever, Taleo, iCIMS, SuccessFactors, and TCS iON.
                   </p>
+                  {candidatePhoto && (
+                    <label style={{ display: "inline-flex", alignItems: "center", gap: "8px", marginTop: "8px", fontSize: "13px", color: "#334155", cursor: "pointer" }}>
+                      <input
+                        type="checkbox"
+                        checked={includePhotoInExport}
+                        onChange={(e) => setIncludePhotoInExport(e.target.checked)}
+                      />
+                      <span>Include candidate photo in exported resume (off by default for ATS safety)</span>
+                    </label>
+                  )}
                 </div>
                 <div className="download-buttons-wrapper">
                   <button
@@ -3760,8 +3626,8 @@ function App() {
                     <button
                       type="button"
                       className="btn-undo-redo"
-                      onClick={undoSinglePageResume}
-                      disabled={singlePageResumeHistory.length === 0}
+                      onClick={undoResumeData}
+                      disabled={resumeHistory.length === 0}
                       title="Undo last change"
                     >
                       ↶ Undo
@@ -3769,8 +3635,8 @@ function App() {
                     <button
                       type="button"
                       className="btn-undo-redo"
-                      onClick={redoSinglePageResume}
-                      disabled={singlePageResumeFuture.length === 0}
+                      onClick={redoResumeData}
+                      disabled={resumeFuture.length === 0}
                       title="Redo next change"
                     >
                       ↷ Redo
@@ -3782,7 +3648,7 @@ function App() {
                     className="btn-refresh-resume"
                     onClick={handleSinglePageRefresh}
                     disabled={isSinglePageRefreshing}
-                    title="Regenerate single-page resume with optimized density"
+                    title="Re-layout single-page resume with optimized density"
                   >
                     {isSinglePageRefreshing ? (
                       <span className="refresh-spinner animate-spin">⟳</span>
@@ -3799,17 +3665,11 @@ function App() {
                     onChange={(e) => handleSelectionFontChange(e.target.value, "single")}
                     title="Change resume typography font family"
                   >
-                    <option value="">🔤 Font: Default</option>
+                    <option value="">Font: Arial (Default)</option>
+                    <option value="'Arial', sans-serif">Arial</option>
                     <option value="'Calibri', 'Carlito', sans-serif">Calibri</option>
                     <option value="'Times New Roman', 'Liberation Serif', serif">Times New Roman</option>
-                    <option value="'Arial', sans-serif">Arial</option>
                     <option value="Georgia, serif">Georgia</option>
-                    <option value="Garamond, serif">Garamond</option>
-                    <option value="'Inter', sans-serif">Inter</option>
-                    <option value="'Roboto', sans-serif">Roboto</option>
-                    <option value="Cambria, serif">Cambria</option>
-                    <option value="'Trebuchet MS', sans-serif">Trebuchet MS</option>
-                    <option value="Verdana, sans-serif">Verdana</option>
                   </select>
 
                   <div className="banner-size-btn-group" title="Highlight any text in resume to increase/decrease its size">
@@ -3859,9 +3719,10 @@ function App() {
               </div>
 
               {/* Single-Page Resume Paper Container */}
+              <div className="preview-with-ats-layout">
               <div className="fresher-preview-container">
                 <ResumeSectionErrorBoundary>
-                {singlePageResume ? (
+                {resumeData ? (
                   <div
                     ref={singlePageResumeRef}
                     className={`single-page-resume-paper density-${singlePageDensity}`}
@@ -3878,28 +3739,24 @@ function App() {
                         <EditableResumeText
                           as="h2"
                           className={`candidate-name ${singlePageWordMode ? "word-editable" : ""}`}
-                          value={formatCandidateName(singlePageResume.name)}
+                          value={formatCandidateName(resumeData.name)}
                           editable={singlePageWordMode}
-                          onCommit={(val) => {
-                            setSinglePageResumeWithHistory((prev) => (prev ? { ...prev, name: val } : prev));
-                            triggerSinglePageSaveIndicator();
-                          }}
+                          onCommit={(val) => updateField("name", val)}
                           title={singlePageWordMode ? "Click to edit candidate name" : ""}
                         />
                         <div className="candidate-contact">
                           {(() => {
-                            const contactObj = getNormalizedContact(singlePageResume.contact);
+                            const contactObj = getNormalizedContact(resumeData.contact);
                             const items = [];
                             if (contactObj.email) {
                               items.push(
                                 <span key="email" className="contact-field-item">
-                                  <span className="contact-icon">✉</span>
                                   <EditableResumeText
                                     as="span"
                                     className={`contact-val ${singlePageWordMode ? "word-editable" : ""}`}
                                     value={contactObj.email}
                                     editable={singlePageWordMode}
-                                    onCommit={(val) => updateSinglePageContactField("email", val)}
+                                    onCommit={(val) => updateContactField("email", val)}
                                     title={singlePageWordMode ? "Click to edit email" : ""}
                                   />
                                 </span>
@@ -3908,13 +3765,12 @@ function App() {
                             if (contactObj.phone) {
                               items.push(
                                 <span key="phone" className="contact-field-item">
-                                  <span className="contact-icon">📱</span>
                                   <EditableResumeText
                                     as="span"
                                     className={`contact-val ${singlePageWordMode ? "word-editable" : ""}`}
                                     value={formatPhoneDisplay(contactObj.phone)}
                                     editable={singlePageWordMode}
-                                    onCommit={(val) => updateSinglePageContactField("phone", val)}
+                                    onCommit={(val) => updateContactField("phone", val)}
                                     title={singlePageWordMode ? "Click to edit phone" : ""}
                                   />
                                 </span>
@@ -3923,13 +3779,12 @@ function App() {
                             if (contactObj.location) {
                               items.push(
                                 <span key="location" className="contact-field-item">
-                                  <span className="contact-icon">📍</span>
                                   <EditableResumeText
                                     as="span"
                                     className={`contact-val ${singlePageWordMode ? "word-editable" : ""}`}
                                     value={contactObj.location}
                                     editable={singlePageWordMode}
-                                    onCommit={(val) => updateSinglePageContactField("location", val)}
+                                    onCommit={(val) => updateContactField("location", val)}
                                     title={singlePageWordMode ? "Click to edit location" : ""}
                                   />
                                 </span>
@@ -3945,8 +3800,7 @@ function App() {
                                   className="contact-link"
                                   title="Open LinkedIn Profile"
                                 >
-                                  <span className="contact-icon">🔗</span>
-                                  <EditableResumeText as="span" className="contact-val" value="LinkedIn" editable={false} />
+                                  <EditableResumeText as="span" className="contact-val" value={formatContactUrlDisplay(contactObj.linkedin)} editable={false} />
                                 </a>
                               );
                             }
@@ -3960,8 +3814,7 @@ function App() {
                                   className="contact-link"
                                   title="Open GitHub Profile"
                                 >
-                                  <span className="contact-icon">💻</span>
-                                  <EditableResumeText as="span" className="contact-val" value="GitHub" editable={false} />
+                                  <EditableResumeText as="span" className="contact-val" value={formatContactUrlDisplay(contactObj.github)} editable={false} />
                                 </a>
                               );
                             }
@@ -3974,7 +3827,7 @@ function App() {
                           })()}
                         </div>
                       </div>
-                      {candidatePhoto && (
+                      {includePhotoInExport && candidatePhoto && (
                         <div className="candidate-header-photo-wrap">
                           <img
                             src={candidatePhoto}
@@ -3986,48 +3839,76 @@ function App() {
                     </div>
 
                     {/* 2. Summary */}
-                    {singlePageResume.summary && (
+                    {resumeData.summary && (
                       <div className="resume-paper-block">
-                        <EditableResumeText as="h4" className="resume-sec-title" value="SUMMARY" editable={false} />
+                        <EditableResumeText as="h4" className="resume-sec-title" value="Summary" editable={false} />
                         <EditableResumeText
                           as="p"
                           className={`resume-summary-text ${singlePageWordMode ? "word-editable" : ""}`}
-                          value={singlePageResume.summary}
+                          value={resumeData.summary}
                           editable={singlePageWordMode}
-                          onCommit={(val) => updateSinglePageSummary(val)}
+                          onCommit={(val) => updateField("summary", val)}
                           title={singlePageWordMode ? "Click to edit summary directly" : ""}
                         />
                       </div>
                     )}
 
-                    {/* 3. Core Skills */}
-                    {singlePageResume.skills && (
+                    {/* 3. Skills */}
+                    {resumeData.skills && (
                       <div className="resume-paper-block">
-                        <EditableResumeText as="h4" className="resume-sec-title" value="CORE SKILLS & TECHNOLOGIES" editable={false} />
+                        <EditableResumeText as="h4" className="resume-sec-title" value="Skills" editable={false} />
                         <div className="resume-skills-block">
-                          {Array.isArray(singlePageResume.skills) ? (
-                            <div className="resume-skill-row">
-                              <EditableResumeText as="strong" value="Technical Competencies: " editable={false} />
-                              <EditableResumeText
-                                as="span"
-                                className={singlePageWordMode ? "word-editable" : ""}
-                                value={singlePageResume.skills.join(", ")}
-                                editable={singlePageWordMode}
-                                onCommit={(val) => {
-                                  const newArr = val.split(",").map((s) => s.trim()).filter(Boolean);
-                                  setSinglePageResumeWithHistory((prev) => (prev ? { ...prev, skills: newArr } : prev));
-                                  triggerSinglePageSaveIndicator();
-                                }}
-                                title={singlePageWordMode ? "Click to edit skills list" : ""}
-                              />
-                            </div>
-                          ) : singlePageResume.skills && typeof singlePageResume.skills === "object" ? (
-                            Object.entries(singlePageResume.skills).map(([cat, list]) => {
-                              if (cat === "missing_from_resume" || !list || (Array.isArray(list) && list.length === 0)) return null;
-                              const label =
-                                cat === "matching_with_jd" || cat === "targeted_jd_stack" || cat === "Targeted JD Stack"
-                                  ? "TARGETED JD STACK"
-                                  : cat.replace(/_/g, " ").toUpperCase();
+                          {Array.isArray(resumeData.skills) ? (
+                            resumeData.skills.some((s) => s && typeof s === "object" && "category" in s) ? (
+                              resumeData.skills.slice(0, 12).map((sec, sIdx) => {
+                                if (!sec || !sec.category || !Array.isArray(sec.items) || sec.items.length === 0) {
+                                  return null;
+                                }
+                                return (
+                                  <div key={`${sec.category}-${sIdx}`} className="resume-skill-row">
+                                    <EditableResumeText
+                                      as="strong"
+                                      className={singlePageWordMode ? "word-editable" : ""}
+                                      value={`${sec.category}: `}
+                                      editable={singlePageWordMode}
+                                      onCommit={(val) => updateSkillCategory(sec.category, null, val)}
+                                      title={singlePageWordMode ? "Click to edit skill category name" : ""}
+                                    />
+                                    <EditableResumeText
+                                      as="span"
+                                      className={singlePageWordMode ? "word-editable" : ""}
+                                      value={sec.items.join(", ")}
+                                      editable={singlePageWordMode}
+                                      onCommit={(val) => updateSkillCategory(sec.category, val)}
+                                      title={singlePageWordMode ? `Click to edit ${sec.category}` : ""}
+                                    />
+                                  </div>
+                                );
+                              })
+                            ) : (
+                              <div className="resume-skill-row">
+                                <EditableResumeText as="strong" value="Skills: " editable={false} />
+                                <EditableResumeText
+                                  as="span"
+                                  className={singlePageWordMode ? "word-editable" : ""}
+                                  value={resumeData.skills.join(", ")}
+                                  editable={singlePageWordMode}
+                                  onCommit={(val) => updateField("skills", val.split(",").map((s) => s.trim()).filter(Boolean))}
+                                  title={singlePageWordMode ? "Click to edit skills list" : ""}
+                                />
+                              </div>
+                            )
+                          ) : resumeData.skills && typeof resumeData.skills === "object" ? (
+                            Object.entries(resumeData.skills).map(([cat, list]) => {
+                              if (
+                                cat === "missing_from_resume" ||
+                                cat === "matching_with_jd" ||
+                                cat === "targeted_jd_stack" ||
+                                cat === "Targeted JD Stack" ||
+                                !list ||
+                                (Array.isArray(list) && list.length === 0)
+                              ) return null;
+                              const label = cat.replace(/_/g, " ");
                               const valStr = Array.isArray(list) ? list.join(", ") : String(list);
                               if (!valStr.trim()) return null;
                               return (
@@ -4038,24 +3919,24 @@ function App() {
                                     className={singlePageWordMode ? "word-editable" : ""}
                                     value={valStr}
                                     editable={singlePageWordMode}
-                                    onCommit={(val) => updateSinglePageSkillCategory(cat, val)}
+                                    onCommit={(val) => updateSkillCategory(cat, val)}
                                     title={singlePageWordMode ? `Click to edit ${label}` : ""}
                                   />
                                 </div>
                               );
                             })
                           ) : (
-                            <EditableResumeText as="p" value={String(singlePageResume.skills || "")} editable={false} />
+                            <EditableResumeText as="p" value={String(resumeData.skills || "")} editable={false} />
                           )}
                         </div>
                       </div>
                     )}
 
-                    {/* 4. Experience (Strictly 3 bullets per internship) */}
-                    {safeArray(singlePageResume.experience).length > 0 && (
+                    {/* 4. Experience */}
+                    {safeArray(resumeData.experience).length > 0 && (
                       <div className="resume-paper-block">
-                        <EditableResumeText as="h4" className="resume-sec-title" value="EXPERIENCE" editable={false} />
-                        {safeArray(singlePageResume.experience).map((job, idx) => (
+                        <EditableResumeText as="h4" className="resume-sec-title" value="Experience" editable={false} />
+                        {safeArray(resumeData.experience).map((job, idx) => (
                           <div key={idx} className="resume-exp-item">
                             <div className="exp-line-header">
                               <div className="exp-title-company-wrap">
@@ -4064,7 +3945,7 @@ function App() {
                                   className={`exp-role ${singlePageWordMode ? "word-editable" : ""}`}
                                   value={job.role || job.title}
                                   editable={singlePageWordMode}
-                                  onCommit={(val) => updateSinglePageExpRole(idx, val)}
+                                  onCommit={(val) => updateExpField(idx, "role", val)}
                                   title={singlePageWordMode ? "Click to edit job role" : ""}
                                 />
                                 {job.company && (
@@ -4075,7 +3956,7 @@ function App() {
                                       className={`exp-company exp-company-highlight ${singlePageWordMode ? "word-editable" : ""}`}
                                       value={job.company}
                                       editable={singlePageWordMode}
-                                      onCommit={(val) => updateSinglePageExpCompany(idx, val)}
+                                      onCommit={(val) => updateExpField(idx, "company", val)}
                                       title={singlePageWordMode ? "Click to edit company name" : ""}
                                     />
                                   </>
@@ -4094,28 +3975,29 @@ function App() {
                                 className={`exp-duration ${singlePageWordMode ? "word-editable" : ""}`}
                                 value={job.duration || job.dates}
                                 editable={singlePageWordMode}
-                                onCommit={(val) => updateSinglePageExpDuration(idx, val)}
+                                onCommit={(val) => updateExpField(idx, "duration", val)}
                                 title={singlePageWordMode ? "Click to edit duration" : ""}
                               />
                             </div>
                             <ul className="exp-bullets">
                               {safeArray(job.bullets)
-                                .filter((b) => b && (typeof b === "string" ? cleanBulletText(b).length > 0 : true))
-                                .map((b, bIdx) => (
-                                  <li key={bIdx} className="word-bullet-item">
+                                .map((b, origIdx) => ({ b, origIdx }))
+                                .filter(({ b }) => b && (typeof b === "string" ? cleanBulletText(b).length > 0 : true))
+                                .map(({ b, origIdx }) => (
+                                  <li key={origIdx} className="word-bullet-item">
                                     <EditableResumeText
                                       as="span"
                                       className={`bullet-text ${singlePageWordMode ? "word-editable" : ""}`}
                                       value={cleanBulletText(b)}
                                       editable={singlePageWordMode}
-                                      onCommit={(val) => updateSinglePageExpBullet(idx, bIdx, val)}
+                                      onCommit={(val) => updateExpBullet(idx, origIdx, val)}
                                       title={singlePageWordMode ? "Click to edit bullet" : ""}
                                     />
                                     {singlePageWordMode && (
                                       <button
                                         type="button"
                                         className="btn-delete-bullet"
-                                        onClick={() => deleteSinglePageExpBullet(idx, bIdx)}
+                                        onClick={() => deleteExpBullet(idx, origIdx)}
                                         title="Delete bullet point"
                                       >
                                         ✕
@@ -4129,11 +4011,11 @@ function App() {
                       </div>
                     )}
 
-                    {/* 5. Key Projects */}
-                    {safeArray(singlePageResume.projects).length > 0 && (
+                    {/* 5. Projects */}
+                    {safeArray(resumeData.projects).length > 0 && (
                       <div className="resume-paper-block">
-                        <EditableResumeText as="h4" className="resume-sec-title" value="KEY PROJECTS" editable={false} />
-                        {safeArray(singlePageResume.projects).map((proj, idx) => (
+                        <EditableResumeText as="h4" className="resume-sec-title" value="Projects" editable={false} />
+                        {safeArray(resumeData.projects).map((proj, idx) => (
                           <div key={idx} className="resume-proj-item">
                             <div className="proj-line-header">
                               <EditableResumeText
@@ -4141,7 +4023,7 @@ function App() {
                                 className={`proj-name ${singlePageWordMode ? "word-editable" : ""}`}
                                 value={proj.name || proj.title}
                                 editable={singlePageWordMode}
-                                onCommit={(val) => updateSinglePageProjectName(idx, val)}
+                                onCommit={(val) => updateProjField(idx, "name", val)}
                                 title={singlePageWordMode ? "Click to edit project name" : ""}
                               />
                               {proj.technologies && (
@@ -4152,7 +4034,7 @@ function App() {
                                     className={singlePageWordMode ? "word-editable" : ""}
                                     value={proj.technologies}
                                     editable={singlePageWordMode}
-                                    onCommit={(val) => updateSinglePageProjectTech(idx, val)}
+                                    onCommit={(val) => updateProjField(idx, "technologies", val)}
                                     title={singlePageWordMode ? "Click to edit tech stack" : ""}
                                   />
                                   <EditableResumeText as="span" value=")" editable={false} />
@@ -4161,22 +4043,23 @@ function App() {
                             </div>
                             <ul className="proj-bullets">
                               {safeArray(proj.bullets)
-                                .filter((b) => b && (typeof b === "string" ? cleanBulletText(b).length > 0 : true))
-                                .map((b, bIdx) => (
-                                  <li key={bIdx} className="word-bullet-item">
+                                .map((b, origIdx) => ({ b, origIdx }))
+                                .filter(({ b }) => b && (typeof b === "string" ? cleanBulletText(b).length > 0 : true))
+                                .map(({ b, origIdx }) => (
+                                  <li key={origIdx} className="word-bullet-item">
                                     <EditableResumeText
                                       as="span"
                                       className={`bullet-text ${singlePageWordMode ? "word-editable" : ""}`}
                                       value={cleanBulletText(b)}
                                       editable={singlePageWordMode}
-                                      onCommit={(val) => updateSinglePageProjectBullet(idx, bIdx, val)}
+                                      onCommit={(val) => updateProjBullet(idx, origIdx, val)}
                                       title={singlePageWordMode ? "Click to edit project bullet" : ""}
                                     />
                                     {singlePageWordMode && (
                                       <button
                                         type="button"
                                         className="btn-delete-bullet"
-                                        onClick={() => deleteSinglePageProjBullet(idx, bIdx)}
+                                        onClick={() => deleteProjBullet(idx, origIdx)}
                                         title="Delete project bullet"
                                       >
                                         ✕
@@ -4191,10 +4074,10 @@ function App() {
                     )}
 
                     {/* 6. Education */}
-                    {safeArray(singlePageResume.education).length > 0 && (
+                    {safeArray(resumeData.education).length > 0 && (
                       <div className="resume-paper-block">
-                        <EditableResumeText as="h4" className="resume-sec-title" value="EDUCATION" editable={false} />
-                        {safeArray(singlePageResume.education).map((rawEdu, idx) => {
+                        <EditableResumeText as="h4" className="resume-sec-title" value="Education" editable={false} />
+                        {safeArray(resumeData.education).map((rawEdu, idx) => {
                           const edu = formatEducationItem(rawEdu);
                           return (
                             <div key={idx} className="resume-edu-item">
@@ -4204,7 +4087,7 @@ function App() {
                                   className={`edu-inst ${singlePageWordMode ? "word-editable" : ""}`}
                                   value={edu.instLine}
                                   editable={singlePageWordMode}
-                                  onCommit={(val) => updateSinglePageEduInstitution(idx, val)}
+                                  onCommit={(val) => updateEduField(idx, "institution", val)}
                                   title={singlePageWordMode ? "Click to edit institution" : ""}
                                 />
                                 {edu.year && (
@@ -4213,7 +4096,7 @@ function App() {
                                     className={`edu-duration ${singlePageWordMode ? "word-editable" : ""}`}
                                     value={edu.year}
                                     editable={singlePageWordMode}
-                                    onCommit={(val) => updateSinglePageEduYear(idx, val)}
+                                    onCommit={(val) => updateEduField(idx, "year", val)}
                                     title={singlePageWordMode ? "Click to edit year" : ""}
                                   />
                                 )}
@@ -4224,7 +4107,7 @@ function App() {
                                   className={`edu-degree ${singlePageWordMode ? "word-editable" : ""}`}
                                   value={edu.degreeLine}
                                   editable={singlePageWordMode}
-                                  onCommit={(val) => updateSinglePageEduDegree(idx, val)}
+                                  onCommit={(val) => updateEduField(idx, "degree", val)}
                                   title={singlePageWordMode ? "Click to edit degree" : ""}
                                 />
                               </div>
@@ -4235,25 +4118,25 @@ function App() {
                     )}
 
                     {/* 7. Certifications */}
-                    {safeArray(singlePageResume.certifications).length > 0 && (
+                    {safeArray(resumeData.certifications).length > 0 && (
                       <div className="resume-paper-block">
-                        <EditableResumeText as="h4" className="resume-sec-title" value="CERTIFICATIONS" editable={false} />
+                        <EditableResumeText as="h4" className="resume-sec-title" value="Certifications" editable={false} />
                         <ul className="cert-list">
-                          {safeArray(singlePageResume.certifications).map((cert, idx) => (
+                          {safeArray(resumeData.certifications).map((cert, idx) => (
                             <li key={idx} className="word-bullet-item">
                               <EditableResumeText
                                 as="span"
                                 className={`bullet-text ${singlePageWordMode ? "word-editable" : ""}`}
                                 value={cert}
                                 editable={singlePageWordMode}
-                                onCommit={(val) => updateSinglePageCert(idx, val)}
+                                onCommit={(val) => updateCert(idx, val)}
                                 title={singlePageWordMode ? "Click to edit certification" : ""}
                               />
                               {singlePageWordMode && (
                                 <button
                                   type="button"
                                   className="btn-delete-bullet"
-                                  onClick={() => deleteSinglePageCert(idx)}
+                                  onClick={() => deleteCert(idx)}
                                   title="Delete certification"
                                 >
                                   ✕
@@ -4271,6 +4154,8 @@ function App() {
                   </div>
                 )}
                 </ResumeSectionErrorBoundary>
+              </div>
+              {renderAtsReportSidebar()}
               </div>
             </section>
           </div>

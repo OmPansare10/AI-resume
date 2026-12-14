@@ -4517,3 +4517,124 @@ body {
 .contact-val {
   display: inline-block !important;
 }
+
+/* ------------------------- */
+/* Project Bank Editor       */
+/* ------------------------- */
+.project-bank-container {
+  margin-top: 14px;
+  padding: 12px 14px;
+  background: #f8fafc;
+  border: 1px solid #e2e8f0;
+  border-radius: 10px;
+}
+
+.project-bank-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.project-bank-header strong {
+  font-size: 13.5px;
+  color: #1e293b;
+}
+
+.project-bank-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-top: 10px;
+  max-height: 290px;
+  overflow-y: auto;
+  padding-right: 2px;
+}
+
+.project-bank-item {
+  background: #ffffff;
+  border: 1px solid #e2e8f0;
+  border-radius: 8px;
+  padding: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.project-bank-item-top {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.project-bank-row-two {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+}
+
+.pb-input,
+.pb-textarea {
+  width: 100%;
+  box-sizing: border-box;
+  border: 1px solid #cbd5e1;
+  border-radius: 6px;
+  padding: 6px 8px;
+  font-size: 12.5px;
+  color: #1e293b;
+  background: #ffffff;
+  font-family: inherit;
+}
+
+.pb-title-input {
+  flex: 1;
+  font-weight: 600;
+}
+
+.pb-textarea {
+  resize: vertical;
+  line-height: 1.4;
+}
+
+/* ------------------------- */
+/* Preview + ATS Report Side */
+/* ------------------------- */
+.preview-with-ats-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 285px;
+  gap: 18px;
+  align-items: start;
+}
+
+.preview-with-ats-layout .resume-viewport,
+.preview-with-ats-layout .fresher-preview-container {
+  overflow-x: auto;
+  min-width: 0;
+}
+
+.ats-report-sidebar {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  position: sticky;
+  top: 16px;
+}
+
+.ats-sidebar-gauge {
+  padding: 16px;
+}
+
+@media (max-width: 1024px) {
+  .preview-with-ats-layout {
+    grid-template-columns: 1fr;
+  }
+
+  .ats-report-sidebar {
+    position: static;
+  }
+
+  .project-bank-row-two {
+    grid-template-columns: 1fr;
+  }
+}

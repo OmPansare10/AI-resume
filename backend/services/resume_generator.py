@@ -29,13 +29,19 @@ from services.fresher_resume_service import format_education_entry, sanitize_bul
 WINDOWS_FONTS_DIR = r"C:\Windows\Fonts"
 
 FONT_FAMILY_MAP: Dict[str, Tuple[str, str, str, str, str]] = {
-    # key -> (docx_body_font, reg_ttf, bold_ttf, italic_ttf, bold_italic_ttf)
+    # Standard ATS-safe fonts only: Arial, Calibri, Times New Roman, Georgia
     "arial": ("Arial", "arial.ttf", "arialbd.ttf", "ariali.ttf", "arialbi.ttf"),
     "calibri": ("Calibri", "calibri.ttf", "calibrib.ttf", "calibrii.ttf", "calibriz.ttf"),
-    "segoe ui": ("Segoe UI", "segoeui.ttf", "segoeuib.ttf", "segoeuii.ttf", "segoeuiz.ttf"),
     "georgia": ("Georgia", "georgia.ttf", "georgiab.ttf", "georgiai.ttf", "georgiaz.ttf"),
     "times new roman": ("Times New Roman", "times.ttf", "timesbd.ttf", "timesi.ttf", "timesbi.ttf"),
 }
+
+US_LOCATION_PATTERN = re.compile(
+    r"(?:\busa\b|\bunited states\b|\bu\.s\.a?\b|\bcalifornia\b|\bnew york\b|\btexas\b|"
+    r"\bwashington\b|\bflorida\b|\billinois\b|\bmassachusetts\b|\bseattle\b|\baustin\b|"
+    r"\bsan francisco\b|\bchicago\b|\bboston\b|,\s*(?:CA|NY|TX|WA|FL|IL|MA|NJ|GA|NC|VA)\b)",
+    re.I,
+)
 
 
 def set_cell_margins(cell, top=50, bottom=50, left=50, right=50):
@@ -149,7 +155,133 @@ def _normalize_url(raw: str) -> Optional[str]:
     return f"https://{s.lstrip('/')}"
 
 
-def _build_contact_entries(contact_raw: Any) -> Tuple[List[Dict[str, Optional[str]]], List[Tuple[str, str]]]:
+def _detect_page_size_spec(resume_data: Dict[str, Any]) -> Tuple[str, float, float, float, float]:
+    """
+    Return (label, width_in, height_in, width_pt, height_pt).
+    Uses US Letter for US candidates and A4 for India / international candidates.
+    """
+    explicit = str(resume_data.get("page_size") or "").strip().lower()
+    if explicit == "letter":
+        return ("Letter", 8.5, 11.0, 612.0, 792.0)
+    if explicit == "a4":
+        return ("A4", 8.27, 11.69, 595.0, 842.0)
+
+    contact = resume_data.get("contact") if isinstance(resume_data.get("contact"), dict) else {}
+    loc = str(contact.get("location") or resume_data.get("location") or "")
+    phone = str(contact.get("phone") or "").strip()
+    is_us = bool(
+        US_LOCATION_PATTERN.search(loc)
+        or (phone.startswith("+1") and not phone.startswith("+191"))
+    )
+    if is_us:
+        return ("Letter", 8.5, 11.0, 612.0, 792.0)
+    return ("A4", 8.27, 11.69, 595.0, 842.0)
+
+
+def _estimate_experience_years(resume_data: Dict[str, Any]) -> float:
+    """Estimate total years of experience from resume experience durations."""
+    month_map = {
+        "jan": 1, "feb": 2, "mar": 3, "apr": 4, "may": 5, "jun": 6,
+        "jul": 7, "aug": 8, "sep": 9, "oct": 10, "nov": 11, "dec": 12,
+    }
+    now = datetime.now()
+    total_months = 0
+    for exp in (resume_data.get("experience") or []):
+        if not isinstance(exp, dict):
+            continue
+        dur = str(exp.get("duration") or exp.get("dates") or "").strip()
+        if not dur:
+            continue
+        parts = [p.strip() for p in re.split(r"\s*[-–—]\s*", dur) if p.strip()]
+        if len(parts) < 2:
+            continue
+
+        def _parse_ym(token: str) -> Optional[Tuple[int, int]]:
+            if re.search(r"\b(?:present|ongoing|current|now)\b", token, re.I):
+                return (now.year, now.month)
+            m = re.search(r"\b(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?\s*(20\d{2}|19\d{2})\b", token, re.I)
+            if m:
+                return (int(m.group(2)), month_map[m.group(1).lower()[:3]])
+            m_yr = re.search(r"\b(20\d{2}|19\d{2})\b", token)
+            if m_yr:
+                return (int(m_yr.group(1)), 1)
+            return None
+
+        start_ym = _parse_ym(parts[0])
+        end_ym = _parse_ym(parts[-1])
+        if start_ym and end_ym:
+            months = max(0, (end_ym[0] - start_ym[0]) * 12 + (end_ym[1] - start_ym[1]) + 1)
+            total_months += months
+    return round(total_months / 12.0, 2)
+
+
+def _should_use_single_page(resume_data: Dict[str, Any], explicit_single_page: bool) -> bool:
+    """Enforce single-page layout for explicit single_page requests or < ~5 years experience in ATS mode."""
+    if explicit_single_page or resume_data.get("single_page") or resume_data.get("compact_layout"):
+        return True
+    if resume_data.get("ats_mode") and resume_data.get("single_page") is not False:
+        return _estimate_experience_years(resume_data) < 5.0
+    return False
+
+
+def build_ats_download_filename(resume_data: Dict[str, Any], ext: str) -> str:
+    """Build Firstname_Lastname_Role.<ext> filename cleanly."""
+    raw_name = str(resume_data.get("name") or "Candidate Resume").strip()
+    name_parts = [re.sub(r"[^A-Za-z0-9]+", "", p) for p in raw_name.split() if re.sub(r"[^A-Za-z0-9]+", "", p)]
+    if len(name_parts) >= 2:
+        name_slug = f"{name_parts[0].title()}_{name_parts[-1].title()}"
+    elif len(name_parts) == 1:
+        name_slug = name_parts[0].title()
+    else:
+        name_slug = "Candidate"
+
+    raw_role = str(
+        resume_data.get("job_title")
+        or resume_data.get("target_role")
+        or (resume_data.get("tailoring_metadata") or {}).get("target_role")
+        or ((resume_data.get("experience") or [{}])[0].get("role") if isinstance(resume_data.get("experience"), list) and resume_data.get("experience") else "")
+        or "Resume"
+    ).strip()
+    role_tokens = [re.sub(r"[^A-Za-z0-9]+", "", t) for t in raw_role.split() if re.sub(r"[^A-Za-z0-9]+", "", t)]
+    role_slug = "_".join(t.title() for t in role_tokens[:5]) or "Resume"
+    clean_ext = ext.lstrip(".").lower()
+    return f"{name_slug}_{role_slug}.{clean_ext}"
+
+
+def _build_document_metadata(resume_data: Dict[str, Any]) -> Dict[str, str]:
+    """Build document title and metadata dictionary for DOCX and PDF exports."""
+    candidate_name = str(resume_data.get("name") or "Candidate").strip()
+    role_title = str(
+        resume_data.get("job_title")
+        or resume_data.get("target_role")
+        or (resume_data.get("tailoring_metadata") or {}).get("target_role")
+        or "Software Engineer"
+    ).strip()
+    keywords_list = []
+    skills = resume_data.get("skills")
+    if isinstance(skills, dict):
+        for k, v in skills.items():
+            if str(k).lower() != "missing_from_resume" and isinstance(v, list):
+                keywords_list.extend(str(item).strip() for item in v if str(item).strip())
+    elif isinstance(skills, list):
+        for item in skills:
+            if isinstance(item, dict) and isinstance(item.get("items"), list):
+                keywords_list.extend(str(x).strip() for x in item["items"] if str(x).strip())
+            elif str(item).strip():
+                keywords_list.append(str(item).strip())
+    return {
+        "title": f"{candidate_name} - {role_title} Resume",
+        "author": candidate_name,
+        "subject": f"ATS Resume for {role_title}",
+        "keywords": ", ".join(list(dict.fromkeys(keywords_list))[:25]),
+        "creator": "AI Resume Tailor",
+    }
+
+
+def _build_contact_entries(
+    contact_raw: Any,
+    full_urls: bool = False,
+) -> Tuple[List[Dict[str, Optional[str]]], List[Tuple[str, str]]]:
     """Normalize contact fields into display entries and PDF hyperlink targets."""
     contact = contact_raw if isinstance(contact_raw, dict) else {}
     entries: List[Dict[str, Optional[str]]] = []
@@ -165,31 +297,84 @@ def _build_contact_entries(contact_raw: Any) -> Tuple[List[Dict[str, Optional[st
     linkedin_val = str(contact.get("linkedin") or "").strip()
     if linkedin_val:
         url = _normalize_url(linkedin_val) or "https://www.linkedin.com"
-        entries.append({"text": "LinkedIn", "url": url, "kind": "link"})
-        link_targets.append(("LinkedIn", url))
+        display_text = re.sub(r"^https?://(?:www\.)?", "", url, flags=re.I).rstrip("/") if full_urls else "LinkedIn"
+        entries.append({"text": display_text, "url": url, "kind": "link"})
+        link_targets.append((display_text, url))
 
     github_val = str(contact.get("github") or "").strip()
     if github_val:
         url = _normalize_url(github_val) or "https://github.com"
-        entries.append({"text": "GitHub", "url": url, "kind": "link"})
-        link_targets.append(("GitHub", url))
+        display_text = re.sub(r"^https?://(?:www\.)?", "", url, flags=re.I).rstrip("/") if full_urls else "GitHub"
+        entries.append({"text": display_text, "url": url, "kind": "link"})
+        link_targets.append((display_text, url))
 
     return entries, link_targets
 
 
-def _collect_skill_rows(skills: Any) -> List[Tuple[str, str]]:
-    """Extract normalized (UPPERCASE CATEGORY, comma-separated values) rows matching preview."""
+def _merge_small_skill_rows_for_single_page(rows: List[Tuple[str, str]], max_rows: int = 6) -> List[Tuple[str, str]]:
+    """
+    When exporting in single-page mode with many categories, merge small complementary
+    categories cleanly so every skill is preserved without dropping anything.
+    """
+    if len(rows) <= max_rows:
+        return rows
+
+    ordered = list(rows)
+    merge_specs = [
+        ("TOOLS", "METHODOLOGIES", "TOOLS & METHODOLOGIES"),
+        ("TESTING", "CORE CONCEPTS", "TESTING & CORE CONCEPTS"),
+        ("AI FRAMEWORKS & LIBRARIES", "MLOPS & CLOUD", "AI & CLOUD"),
+        ("BACKEND", "FRONTEND", "FRAMEWORKS & APIS"),
+    ]
+    for c1, c2, merged_label in merge_specs:
+        if len(ordered) <= max_rows:
+            break
+        idx1 = next((i for i, (lbl, _) in enumerate(ordered) if lbl.upper() == c1), None)
+        idx2 = next((i for i, (lbl, _) in enumerate(ordered) if lbl.upper() == c2), None)
+        if idx1 is not None and idx2 is not None:
+            items1 = [x.strip() for x in ordered[idx1][1].split(",") if x.strip()]
+            items2 = [x.strip() for x in ordered[idx2][1].split(",") if x.strip()]
+            combined = ", ".join(list(dict.fromkeys(items1 + items2)))
+            first_idx = min(idx1, idx2)
+            second_idx = max(idx1, idx2)
+            ordered.pop(second_idx)
+            ordered[first_idx] = (merged_label, combined)
+    return ordered
+
+
+def _collect_skill_rows(skills: Any, ats_mode: bool = False, single_page: bool = False) -> List[Tuple[str, str]]:
+    """Extract normalized (category, comma-separated values) rows matching preview."""
     rows: List[Tuple[str, str]] = []
     if isinstance(skills, dict):
         for cat, slist in skills.items():
-            if cat == "missing_from_resume" or not slist:
+            cat_low = str(cat).lower().replace(" ", "_")
+            if cat_low in ("missing_from_resume",) or (
+                ats_mode and cat_low in ("matching_with_jd", "targeted_jd_stack", "targeted_expertise")
+            ) or not slist:
                 continue
-            label = "TARGETED EXPERTISE" if cat == "matching_with_jd" else cat.replace("_", " ").upper()
+            if ats_mode:
+                label = str(cat).strip()
+            else:
+                label = "TARGETED EXPERTISE" if cat == "matching_with_jd" else cat.replace("_", " ").upper()
             val_str = ", ".join(str(s) for s in slist) if isinstance(slist, list) else str(slist)
             if val_str.strip():
                 rows.append((label, val_str.strip()))
     elif isinstance(skills, list) and skills:
-        rows.append(("TECHNICAL COMPETENCIES", ", ".join(str(s) for s in skills if str(s).strip())))
+        if all(isinstance(x, dict) for x in skills):
+            for entry in skills[:12]:
+                cat_label = str(entry.get("category") or "").strip()
+                items = entry.get("items") or []
+                if not cat_label or not items:
+                    continue
+                val_str = ", ".join(str(s).strip() for s in items if str(s).strip())
+                if val_str:
+                    rows.append((cat_label, val_str))
+        else:
+            lbl = "Skills" if ats_mode else "TECHNICAL COMPETENCIES"
+            rows.append((lbl, ", ".join(str(s) for s in skills if str(s).strip())))
+
+    if single_page and len(rows) > 6:
+        rows = _merge_small_skill_rows_for_single_page(rows, max_rows=6)
     return rows
 
 
@@ -198,9 +383,8 @@ def _build_pdf_archive(
 ) -> Tuple[Optional[fitz.Archive], str]:
     """
     Create an in-memory PyMuPDF Archive containing TrueType fonts (Lucida Sans &
-    Lucida Bright on Windows, which map ASCII spaces, hyphens, 'fi'/'fl' ligatures,
-    and Unicode bullets/en-dashes/em-dashes without U+00A0 or U+FB01 artifacts)
-    plus any embedded candidate/project images.
+    Lucida Bright on Windows, which map ASCII spaces, hyphens, and 'fi'/'fl' ligatures
+    without U+00A0, U+00AD, or U+FB01 extraction artifacts) plus any embedded images.
     """
     font_face_css = ""
     archive: Optional[fitz.Archive] = None
@@ -242,47 +426,66 @@ def build_resume_html_and_css(
     royal blue accent rules, inline Role | Company + right-aligned Duration headers,
     2-line Education formatting, and project Tech styling.
     """
+    ats_mode = bool(resume_data.get("ats_mode"))
+    include_photo = bool(resume_data.get("include_photo")) if (ats_mode or "include_photo" in resume_data) else True
+    single_page = _should_use_single_page(resume_data, single_page)
     font_pref = str(resume_data.get("font_family") or "").lower()
-    skill_rows = _collect_skill_rows(resume_data.get("skills"))
+    font_spec = _resolve_font_spec(font_pref)
+    skill_rows = _collect_skill_rows(resume_data.get("skills"), ats_mode=ats_mode, single_page=single_page)
     exp_list = [e for e in (resume_data.get("experience") or []) if isinstance(e, dict)]
     intern_list = [i for i in (resume_data.get("internships") or []) if isinstance(i, dict)]
     proj_list = [p for p in (resume_data.get("projects") or []) if isinstance(p, dict)]
     edu_list = [e for e in (resume_data.get("education") or []) if isinstance(e, dict)]
     cert_list = [str(c).strip() for c in (resume_data.get("certifications") or []) if str(c).strip()]
 
-    # Adaptive starting font/spacing for single-page mode so both sparse and dense resumes fit harmoniously
-    is_short_single = (
-        single_page
-        and len(exp_list) <= 1
-        and len(proj_list) <= 1
-        and len(skill_rows) <= 7
-    )
-    if single_page:
-        if is_short_single:
-            body_pt, name_pt, sec_pt, hdr_gap, item_gap, b_gap, l_height = 10.0, 19.5, 10.5, 11, 7, 2.5, 1.38
+    if ats_mode:
+        # Strict ATS-safe sizing: 10-11pt body, 14-16pt name, bold-caps underlined headings
+        if single_page:
+            body_pt, name_pt, sec_pt, hdr_gap, item_gap, b_gap, l_height = 10.0, 15.0, 10.5, 5.5, 3.2, 1.0, 1.22
         else:
-            body_pt, name_pt, sec_pt, hdr_gap, item_gap, b_gap, l_height = 7.9, 17.5, 9.2, 6.2, 3.6, 1.0, 1.25
+            body_pt, name_pt, sec_pt, hdr_gap, item_gap, b_gap, l_height = 10.5, 16.0, 11.0, 7.5, 4.5, 1.5, 1.28
     else:
-        body_pt, name_pt, sec_pt, hdr_gap, item_gap, b_gap, l_height = 9.0, 19.0, 10.0, 8.5, 5.0, 1.5, 1.32
+        is_short_single = (
+            single_page
+            and len(exp_list) <= 1
+            and len(proj_list) <= 1
+            and len(skill_rows) <= 7
+        )
+        if single_page:
+            if is_short_single:
+                body_pt, name_pt, sec_pt, hdr_gap, item_gap, b_gap, l_height = 10.0, 19.5, 10.5, 11, 7, 2.5, 1.38
+            else:
+                body_pt, name_pt, sec_pt, hdr_gap, item_gap, b_gap, l_height = 7.9, 17.5, 9.2, 6.2, 3.6, 1.0, 1.25
+        else:
+            body_pt, name_pt, sec_pt, hdr_gap, item_gap, b_gap, l_height = 9.0, 19.0, 10.0, 8.5, 5.0, 1.5, 1.32
 
     extra_images: List[Tuple[bytes, str]] = []
-    photo_bytes = _decode_b64_image(resume_data.get("photo") or resume_data.get("photo_base64"))
+    photo_bytes = _decode_b64_image(resume_data.get("photo") or resume_data.get("photo_base64")) if include_photo else None
     if photo_bytes:
         extra_images.append((photo_bytes, "candidate_photo.img"))
 
-    for idx, proj in enumerate(proj_list):
-        p_bytes = _decode_b64_image(proj.get("image") or proj.get("photo"))
-        if p_bytes:
-            extra_images.append((p_bytes, f"proj_{idx}.img"))
+    if not ats_mode:
+        for idx, proj in enumerate(proj_list):
+            p_bytes = _decode_b64_image(proj.get("image") or proj.get("photo"))
+            if p_bytes:
+                extra_images.append((p_bytes, f"proj_{idx}.img"))
 
     archive, font_face_css = _build_pdf_archive(extra_images)
     has_embed = bool(font_face_css)
-    body_css_family = (
-        "'ResumeSerif', serif"
-        if ("times" in font_pref or "georgia" in font_pref)
-        else "'ResumeSans', sans-serif"
-    ) if has_embed else ("serif" if ("times" in font_pref or "georgia" in font_pref) else "sans-serif")
-    name_css_family = "'ResumeSerif', serif" if has_embed else "serif"
+    if ats_mode:
+        std_name = font_spec[0]
+        if std_name in ("Times New Roman", "Georgia"):
+            body_css_family = f"'ResumeSerif', '{std_name}', Times, serif" if has_embed else f"'{std_name}', Times, serif"
+        else:
+            body_css_family = f"'ResumeSans', {std_name}, Helvetica, sans-serif" if has_embed else f"{std_name}, Helvetica, sans-serif"
+        name_css_family = body_css_family
+    else:
+        body_css_family = (
+            "'ResumeSerif', serif"
+            if ("times" in font_pref or "georgia" in font_pref)
+            else "'ResumeSans', sans-serif"
+        ) if has_embed else ("serif" if ("times" in font_pref or "georgia" in font_pref) else "sans-serif")
+        name_css_family = "'ResumeSerif', serif" if has_embed else "serif"
 
     css = f"""{font_face_css}
 * {{
@@ -320,7 +523,7 @@ table.hdr-photo-tbl td {{ padding: 0 0 4.5pt 0; vertical-align: middle; }}
     margin: 0 0 2pt 0;
 }}
 .contact {{
-    font-size: {max(7.6, body_pt - 0.5)}pt;
+    font-size: {max(8.5, body_pt - 1.0) if ats_mode else max(7.6, body_pt - 0.5)}pt;
     color: #475569;
     margin: 0;
 }}
@@ -328,6 +531,7 @@ table.hdr-photo-tbl td {{ padding: 0 0 4.5pt 0; vertical-align: middle; }}
     color: #1d4ed8;
     font-weight: bold;
     text-decoration: none;
+    white-space: nowrap;
 }}
 .sep {{
     color: #94a3b8;
@@ -342,6 +546,13 @@ table.hdr-photo-tbl td {{ padding: 0 0 4.5pt 0; vertical-align: middle; }}
     padding-bottom: 1.5pt;
     text-transform: uppercase;
     letter-spacing: 0.55pt;
+    break-after: avoid;
+    page-break-after: avoid;
+}}
+.ats-row-hdr {{
+    margin: 2pt 0 1.2pt 0;
+    break-inside: avoid;
+    page-break-inside: avoid;
     break-after: avoid;
     page-break-after: avoid;
 }}
@@ -414,7 +625,8 @@ td.right {{ text-align: right; white-space: nowrap; }}
 }}
 ul.bullets {{
     margin: 0 0 1pt 0;
-    padding-left: 11pt;
+    padding-left: 14pt;
+    list-style-type: disc;
 }}
 ul.bullets li {{
     margin: 0 0 {b_gap}pt 0;
@@ -443,9 +655,9 @@ ul.bullets li {{
     esc = html_lib.escape
     parts: List[str] = []
 
-    # 1. Header (Name + Contact + Optional Photo)
+    # 1. Header (Name + Contact + Opt-In Photo)
     name = esc((resume_data.get("name") or "Candidate Name").strip().upper())
-    contact_entries, link_targets = _build_contact_entries(resume_data.get("contact"))
+    contact_entries, link_targets = _build_contact_entries(resume_data.get("contact"), full_urls=ats_mode)
     contact_html_items: List[str] = []
     for entry in contact_entries:
         txt = esc(entry["text"] or "")
@@ -457,7 +669,14 @@ ul.bullets li {{
             contact_html_items.append(txt)
     contact_bar_html = '<span class="sep"> | </span>'.join(contact_html_items)
 
-    if photo_bytes:
+    if photo_bytes and ats_mode:
+        parts.append(
+            f'<div class="hdr">'
+            f'<div style="margin-bottom: 4pt;"><img src="candidate_photo.img" width="54" height="54" /></div>'
+            f'<div class="name">{name}</div>'
+            f'<div class="contact">{contact_bar_html}</div></div>'
+        )
+    elif photo_bytes:
         parts.append(
             f'<table class="hdr-photo-tbl"><tr>'
             f'<td style="width: 62pt;"><img src="candidate_photo.img" width="54" height="54" /></td>'
@@ -471,15 +690,24 @@ ul.bullets li {{
             f'<div class="contact">{contact_bar_html}</div></div>'
         )
 
+    def _make_row_hdr(left_html: str, right_html: str) -> str:
+        if ats_mode:
+            dur_part = f' <span class="exp-pipe">|</span> {right_html}' if right_html else ""
+            return f'<div class="ats-row-hdr">{left_html}{dur_part}</div>'
+        return (
+            f'<table class="row-hdr"><tr><td class="left">{left_html}</td>'
+            f'<td class="right">{right_html}</td></tr></table>'
+        )
+
     # 2. Summary
     summary = str(resume_data.get("summary") or resume_data.get("resume_summary") or "").strip()
     if summary:
-        parts.append('<div class="sec-title">SUMMARY</div>')
+        parts.append(f'<div class="sec-title">{"Summary" if ats_mode else "SUMMARY"}</div>')
         parts.append(f'<div class="summary">{esc(summary)}</div>')
 
-    # 3. Core Skills & Technologies
+    # 3. Skills
     if skill_rows:
-        parts.append('<div class="sec-title">CORE SKILLS &amp; TECHNOLOGIES</div>')
+        parts.append(f'<div class="sec-title">{"Skills" if ats_mode else "CORE SKILLS &amp; TECHNOLOGIES"}</div>')
         for label, val_str in skill_rows:
             parts.append(
                 f'<div class="skill-row"><span class="skill-lbl">{esc(label)}:</span> {esc(val_str)}</div>'
@@ -487,7 +715,7 @@ ul.bullets li {{
 
     # 4. Experience
     if exp_list:
-        parts.append('<div class="sec-title">EXPERIENCE</div>')
+        parts.append(f'<div class="sec-title">{"Experience" if ats_mode else "EXPERIENCE"}</div>')
         for job in exp_list:
             role = esc(str(job.get("role") or job.get("title") or "Software Engineer").strip())
             comp = esc(str(job.get("company") or "").strip())
@@ -498,7 +726,7 @@ ul.bullets li {{
             if comp:
                 title_html += f'<span class="exp-pipe"> | </span><span class="exp-comp">{comp}</span>'
             if loc:
-                title_html += f'<span class="exp-loc"> &bull; {loc}</span>'
+                title_html += f'<span class="exp-loc"> | {loc}</span>' if ats_mode else f'<span class="exp-loc"> &bull; {loc}</span>'
 
             bullets = [sanitize_bullet_text(b) for b in (job.get("bullets") or []) if sanitize_bullet_text(b)]
             if single_page and not resume_data.get("preview_typography"):
@@ -506,16 +734,12 @@ ul.bullets li {{
             bullets_html = "".join(f"<li>{esc(b)}</li>" for b in bullets)
             ul_block = f'<ul class="bullets">{bullets_html}</ul>' if bullets_html else ""
 
-            parts.append(
-                f'<div class="exp-item">'
-                f'<table class="row-hdr"><tr><td class="left">{title_html}</td>'
-                f'<td class="right"><span class="exp-dur">{dur}</span></td></tr></table>'
-                f"{ul_block}</div>"
-            )
+            row_hdr = _make_row_hdr(title_html, f'<span class="exp-dur">{dur}</span>' if dur else "")
+            parts.append(f'<div class="exp-item">{row_hdr}{ul_block}</div>')
 
     # 5. Internships (if passed separately)
     if intern_list:
-        parts.append('<div class="sec-title">INTERNSHIP EXPERIENCE</div>')
+        parts.append(f'<div class="sec-title">{"Experience" if ats_mode else "INTERNSHIP EXPERIENCE"}</div>')
         for intern in intern_list:
             role = esc(str(intern.get("role") or "Intern").strip())
             comp = esc(str(intern.get("company") or "").strip())
@@ -526,16 +750,12 @@ ul.bullets li {{
             bullets = [sanitize_bullet_text(b) for b in (intern.get("bullets") or []) if sanitize_bullet_text(b)]
             bullets_html = "".join(f"<li>{esc(b)}</li>" for b in bullets)
             ul_block = f'<ul class="bullets">{bullets_html}</ul>' if bullets_html else ""
-            parts.append(
-                f'<div class="exp-item">'
-                f'<table class="row-hdr"><tr><td class="left">{title_html}</td>'
-                f'<td class="right"><span class="exp-dur">{dur}</span></td></tr></table>'
-                f"{ul_block}</div>"
-            )
+            row_hdr = _make_row_hdr(title_html, f'<span class="exp-dur">{dur}</span>' if dur else "")
+            parts.append(f'<div class="exp-item">{row_hdr}{ul_block}</div>')
 
-    # 6. Key Projects
+    # 6. Projects
     if proj_list:
-        parts.append('<div class="sec-title">KEY PROJECTS</div>')
+        parts.append(f'<div class="sec-title">{"Projects" if ats_mode else "KEY PROJECTS"}</div>')
         for idx, proj in enumerate(proj_list):
             pname = esc(str(proj.get("name") or proj.get("title") or "Project").strip())
             tech = esc(str(proj.get("technologies") or proj.get("tools") or "").strip())
@@ -545,10 +765,7 @@ ul.bullets li {{
             if tech:
                 left_html += f' <span class="proj-tech">({tech})</span>'
             if pmeta:
-                hdr_html = (
-                    f'<table class="row-hdr"><tr><td class="left">{left_html}</td>'
-                    f'<td class="right"><span class="exp-dur">{pmeta}</span></td></tr></table>'
-                )
+                hdr_html = _make_row_hdr(left_html, f'<span class="exp-dur">{pmeta}</span>')
             else:
                 hdr_html = f'<div style="margin: 2pt 0 1.2pt 0;">{left_html}</div>'
 
@@ -559,30 +776,39 @@ ul.bullets li {{
             ul_block = f'<ul class="bullets">{bullets_html}</ul>' if bullets_html else ""
 
             img_html = ""
-            if _decode_b64_image(proj.get("image") or proj.get("photo")):
+            if not ats_mode and _decode_b64_image(proj.get("image") or proj.get("photo")):
                 img_html = f'<div class="proj-img-wrap"><img src="proj_{idx}.img" width="160" /></div>'
 
             parts.append(f'<div class="proj-item">{hdr_html}{ul_block}{img_html}</div>')
 
     # 7. Education
     if edu_list:
-        parts.append('<div class="sec-title">EDUCATION</div>')
+        parts.append(f'<div class="sec-title">{"Education" if ats_mode else "EDUCATION"}</div>')
         for edu in edu_list:
             edu_fmt = format_education_entry(edu)
             inst_esc = esc(edu_fmt["inst_line"])
             year_esc = esc(edu_fmt["year"])
             deg_esc = esc(edu_fmt["degree_line"])
-            parts.append(
-                f'<div class="edu-item">'
-                f'<table class="row-hdr"><tr><td class="left"><span class="edu-inst">{inst_esc}</span></td>'
-                f'<td class="right"><span class="edu-yr">{year_esc}</span></td></tr>'
-                f'<tr><td colspan="2"><div class="edu-deg">{deg_esc}</div></td></tr>'
-                f'</table></div>'
-            )
+            if ats_mode:
+                yr_part = f' <span class="exp-pipe">|</span> <span class="edu-yr">{year_esc}</span>' if year_esc else ""
+                parts.append(
+                    f'<div class="edu-item">'
+                    f'<div class="ats-row-hdr"><span class="edu-inst">{inst_esc}</span>{yr_part}</div>'
+                    f'<div class="edu-deg">{deg_esc}</div>'
+                    f'</div>'
+                )
+            else:
+                parts.append(
+                    f'<div class="edu-item">'
+                    f'<table class="row-hdr"><tr><td class="left"><span class="edu-inst">{inst_esc}</span></td>'
+                    f'<td class="right"><span class="edu-yr">{year_esc}</span></td></tr>'
+                    f'<tr><td colspan="2"><div class="edu-deg">{deg_esc}</div></td></tr>'
+                    f'</table></div>'
+                )
 
     # 8. Certifications
     if cert_list:
-        parts.append('<div class="sec-title">CERTIFICATIONS</div>')
+        parts.append(f'<div class="sec-title">{"Certifications" if ats_mode else "CERTIFICATIONS"}</div>')
         c_items = "".join(f"<li>{esc(c)}</li>" for c in cert_list)
         parts.append(f'<ul class="bullets">{c_items}</ul>')
 
@@ -621,20 +847,27 @@ def _write_temp_export_file(
 
 def render_pdf_bytes_from_resume_data(resume_data: Dict[str, Any], single_page: bool = False) -> bytes:
     """
-    Render the resume into in-memory A4 PDF bytes matching the web preview's
-    visual typography, Unicode symbols, single-line headers, and 2-line Education.
+    Render the resume into in-memory text-selectable PDF bytes (A4 for India, Letter for US).
     """
+    ats_mode = bool(resume_data.get("ats_mode"))
+    effective_single_page = _should_use_single_page(resume_data, single_page)
     html_body, css, link_targets, archive = build_resume_html_and_css(
-        resume_data, single_page=single_page
+        resume_data, single_page=effective_single_page
     )
 
-    page_w, page_h = 595.0, 842.0
+    _, _, _, page_w, page_h = _detect_page_size_spec(resume_data)
+    margin_pt = 39.6 if effective_single_page else 46.8  # 0.55 in / 0.65 in
 
-    if single_page:
+    if effective_single_page:
         pdf_doc = fitz.open()
         page = pdf_doc.new_page(width=page_w, height=page_h)
-        target_rect = fitz.Rect(38.0, 26.0, page_w - 38.0, page_h - 26.0)
-        page.insert_htmlbox(target_rect, html_body, css=css, archive=archive, scale_low=0.45)
+        target_rect = fitz.Rect(
+            margin_pt if ats_mode else 38.0,
+            margin_pt if ats_mode else 26.0,
+            page_w - (margin_pt if ats_mode else 38.0),
+            page_h - (margin_pt if ats_mode else 26.0),
+        )
+        page.insert_htmlbox(target_rect, html_body, css=css, archive=archive, scale_low=0.80 if ats_mode else 0.45)
         if len(pdf_doc) > 1:
             while len(pdf_doc) > 1:
                 pdf_doc.delete_page(len(pdf_doc) - 1)
@@ -642,7 +875,12 @@ def render_pdf_bytes_from_resume_data(resume_data: Dict[str, Any], single_page: 
     else:
         story = fitz.Story(html=html_body, user_css=css, archive=archive)
         mediabox = fitz.Rect(0, 0, page_w, page_h)
-        content_rect = fitz.Rect(46.0, 34.0, page_w - 46.0, page_h - 34.0)
+        content_rect = fitz.Rect(
+            margin_pt if ats_mode else 46.0,
+            margin_pt if ats_mode else 34.0,
+            page_w - (margin_pt if ats_mode else 46.0),
+            page_h - (margin_pt if ats_mode else 34.0),
+        )
         bio = io.BytesIO()
         writer = fitz.DocumentWriter(bio)
         while True:
@@ -656,6 +894,15 @@ def render_pdf_bytes_from_resume_data(resume_data: Dict[str, Any], single_page: 
         pdf_doc = fitz.open(stream=bio.getvalue(), filetype="pdf")
         if len(pdf_doc) > 0:
             _attach_pdf_contact_links(pdf_doc[0], link_targets)
+
+    meta = _build_document_metadata(resume_data)
+    pdf_doc.set_metadata({
+        "title": meta["title"],
+        "author": meta["author"],
+        "subject": meta["subject"],
+        "keywords": meta["keywords"],
+        "creator": meta["creator"],
+    })
 
     try:
         return pdf_doc.tobytes()
@@ -674,20 +921,32 @@ def render_pdf_from_resume_data(resume_data: Dict[str, Any], single_page: bool =
 
 def render_docx_bytes_from_resume_data(resume_data: Dict[str, Any], single_page: bool = False) -> bytes:
     """
-    Render the resume into in-memory A4 Microsoft Word (.docx) bytes matching
-    the web preview's exact structure, fonts, colors, single-line Experience headers,
-    italic Project tech stacks, 2-line Education, and clickable contact links.
+    Render the resume into in-memory Microsoft Word (.docx) bytes (A4 for India, Letter for US).
     """
+    ats_mode = bool(resume_data.get("ats_mode"))
+    include_photo = bool(resume_data.get("include_photo")) if (ats_mode or "include_photo" in resume_data) else True
+    single_page = _should_use_single_page(resume_data, single_page)
+
     doc = docx.Document()
+    meta = _build_document_metadata(resume_data)
+    doc.core_properties.title = meta["title"]
+    doc.core_properties.author = meta["author"]
+    doc.core_properties.subject = meta["subject"]
+    doc.core_properties.keywords = meta["keywords"]
+
     body_font, _, _, _, _ = _resolve_font_spec(str(resume_data.get("font_family") or ""))
 
-    # Explicitly configure A4 dimensions (8.27 x 11.69 in) matching preview & PDF proportions
-    margin_y = 0.50 if single_page else 0.52
-    margin_x = 0.50 if single_page else 0.64
-    printable_w = 8.27 - (2.0 * margin_x)
+    _, page_w_in, page_h_in, _, _ = _detect_page_size_spec(resume_data)
+    if ats_mode:
+        margin_y = 0.55 if single_page else 0.65
+        margin_x = 0.55 if single_page else 0.65
+    else:
+        margin_y = 0.50 if single_page else 0.52
+        margin_x = 0.50 if single_page else 0.64
+    printable_w = page_w_in - (2.0 * margin_x)
     for section in doc.sections:
-        section.page_width = Inches(8.27)
-        section.page_height = Inches(11.69)
+        section.page_width = Inches(page_w_in)
+        section.page_height = Inches(page_h_in)
         section.top_margin = Inches(margin_y)
         section.bottom_margin = Inches(margin_y)
         section.left_margin = Inches(margin_x)
@@ -702,9 +961,16 @@ def render_docx_bytes_from_resume_data(resume_data: Dict[str, Any], single_page:
 
     exp_count = len([e for e in (resume_data.get("experience") or []) if isinstance(e, dict)])
     proj_count = len([p for p in (resume_data.get("projects") or []) if isinstance(p, dict)])
-    skill_rows = _collect_skill_rows(resume_data.get("skills"))
+    skill_rows = _collect_skill_rows(resume_data.get("skills"), ats_mode=ats_mode, single_page=single_page)
 
-    if single_page:
+    if ats_mode:
+        if single_page:
+            name_pt, sec_pt, body_pt, hdr_pt, bullet_pt = 15.0, 10.5, 10.0, 10.0, 10.0
+            sec_before, sec_after, bullet_after, item_before, line_sp = Pt(5), Pt(2), Pt(1.0), Pt(2.5), 1.08
+        else:
+            name_pt, sec_pt, body_pt, hdr_pt, bullet_pt = 16.0, 11.0, 10.5, 10.5, 10.5
+            sec_before, sec_after, bullet_after, item_before, line_sp = Pt(7), Pt(3), Pt(1.5), Pt(3.5), 1.12
+    elif single_page:
         dense = (exp_count >= 3 or len(skill_rows) >= 9 or proj_count >= 3)
         name_pt = 17.5 if dense else 19.0
         sec_pt = 9.0 if dense else 10.0
@@ -745,17 +1011,17 @@ def render_docx_bytes_from_resume_data(resume_data: Dict[str, Any], single_page:
         run.font.color.rgb = color
         return run
 
-    # 1. Header (Name + Contact + Optional Photo)
+    # 1. Header (Name + Contact + Opt-In Photo)
     name = (resume_data.get("name") or "Candidate Name").strip().upper()
-    contact_entries, _ = _build_contact_entries(resume_data.get("contact"))
-    photo_bytes = _decode_b64_image(resume_data.get("photo") or resume_data.get("photo_base64"))
+    contact_entries, _ = _build_contact_entries(resume_data.get("contact"), full_urls=ats_mode)
+    photo_bytes = _decode_b64_image(resume_data.get("photo") or resume_data.get("photo_base64")) if include_photo else None
 
     def _populate_contact_paragraph(cp):
         cp.paragraph_format.space_before = Pt(0)
         cp.paragraph_format.space_after = Pt(3 if single_page else 5)
         for idx, entry in enumerate(contact_entries):
             if idx > 0:
-                sep_r = cp.add_run("  |  ")
+                sep_r = cp.add_run(" | " if ats_mode else "  |  ")
                 _style_run(sep_r, max(7.5, body_pt - 0.3), color=COLOR_PIPE)
             if entry["kind"] == "link" and entry["url"]:
                 _add_hyperlink_run(
@@ -765,7 +1031,7 @@ def render_docx_bytes_from_resume_data(resume_data: Dict[str, Any], single_page:
                     font_name=body_font,
                     font_size=max(7.5, body_pt - 0.3),
                     color_hex="1D4ED8",
-                    bold=True,
+                    bold=not ats_mode,
                 )
             else:
                 cr = cp.add_run(entry["text"] or "")
@@ -773,7 +1039,7 @@ def render_docx_bytes_from_resume_data(resume_data: Dict[str, Any], single_page:
         add_horizontal_rule(cp, color_hex="CBD5E1", size=4, space="2")
 
     header_rendered = False
-    if photo_bytes:
+    if photo_bytes and not ats_mode:
         try:
             tbl = doc.add_table(rows=1, cols=2)
             tbl.alignment = WD_TABLE_ALIGNMENT.CENTER
@@ -794,7 +1060,7 @@ def render_docx_bytes_from_resume_data(resume_data: Dict[str, Any], single_page:
             np.alignment = WD_ALIGN_PARAGRAPH.LEFT
             np.paragraph_format.space_before = Pt(0)
             np.paragraph_format.space_after = Pt(1)
-            _style_run(np.add_run(name), name_pt, bold=True, color=COLOR_BLACK, font_name="Times New Roman")
+            _style_run(np.add_run(name), name_pt, bold=True, color=COLOR_BLACK, font_name=body_font if ats_mode else "Times New Roman")
             if contact_entries:
                 cp = c_txt.add_paragraph()
                 cp.alignment = WD_ALIGN_PARAGRAPH.LEFT
@@ -804,11 +1070,20 @@ def render_docx_bytes_from_resume_data(resume_data: Dict[str, Any], single_page:
             header_rendered = False
 
     if not header_rendered:
+        if photo_bytes and ats_mode:
+            try:
+                ip = doc.add_paragraph()
+                ip.alignment = WD_ALIGN_PARAGRAPH.CENTER
+                ip.paragraph_format.space_before = Pt(0)
+                ip.paragraph_format.space_after = Pt(2)
+                ip.add_run().add_picture(BytesIO(photo_bytes), width=Inches(0.8))
+            except Exception:
+                pass
         np = doc.add_paragraph()
         np.alignment = WD_ALIGN_PARAGRAPH.CENTER
         np.paragraph_format.space_before = Pt(0)
         np.paragraph_format.space_after = Pt(1)
-        _style_run(np.add_run(name), name_pt, bold=True, color=COLOR_BLACK, font_name="Times New Roman")
+        _style_run(np.add_run(name), name_pt, bold=True, color=COLOR_BLACK, font_name=body_font if ats_mode else "Times New Roman")
         if contact_entries:
             cp = doc.add_paragraph()
             cp.alignment = WD_ALIGN_PARAGRAPH.CENTER
@@ -819,24 +1094,37 @@ def render_docx_bytes_from_resume_data(resume_data: Dict[str, Any], single_page:
         p.paragraph_format.space_before = sec_before
         p.paragraph_format.space_after = sec_after
         p.paragraph_format.keep_with_next = True
-        _style_run(p.add_run(title.upper()), sec_pt, bold=True, color=COLOR_NAVY)
+        heading_text = title if ats_mode else title.upper()
+        r = _style_run(p.add_run(heading_text), sec_pt, bold=True, color=COLOR_NAVY)
+        if ats_mode:
+            r.font.all_caps = True
         add_horizontal_rule(p, color_hex="2563EB", size=6, space="2")
         return p
 
     def add_compact_bullet(text: str):
-        bp = doc.add_paragraph()
-        bp.paragraph_format.left_indent = Inches(0.18)
-        bp.paragraph_format.first_line_indent = Inches(-0.11)
-        bp.paragraph_format.space_before = Pt(0)
-        bp.paragraph_format.space_after = bullet_after
-        bp.paragraph_format.line_spacing = line_sp
-        _style_run(bp.add_run("\u2022  "), bullet_pt, color=COLOR_PRIMARY)
-        _style_run(bp.add_run(text), bullet_pt, color=COLOR_BODY)
+        if ats_mode:
+            try:
+                bp = doc.add_paragraph(style="List Bullet")
+            except Exception:
+                bp = doc.add_paragraph()
+            bp.paragraph_format.space_before = Pt(0)
+            bp.paragraph_format.space_after = bullet_after
+            bp.paragraph_format.line_spacing = line_sp
+            _style_run(bp.add_run(text), bullet_pt, color=COLOR_BODY)
+        else:
+            bp = doc.add_paragraph()
+            bp.paragraph_format.left_indent = Inches(0.18)
+            bp.paragraph_format.first_line_indent = Inches(-0.11)
+            bp.paragraph_format.space_before = Pt(0)
+            bp.paragraph_format.space_after = bullet_after
+            bp.paragraph_format.line_spacing = line_sp
+            _style_run(bp.add_run("\u2022  "), bullet_pt, color=COLOR_PRIMARY)
+            _style_run(bp.add_run(text), bullet_pt, color=COLOR_BODY)
 
     # 2. Summary
     summary = str(resume_data.get("summary") or resume_data.get("resume_summary") or "").strip()
     if summary:
-        add_section_heading("SUMMARY")
+        add_section_heading("Summary" if ats_mode else "SUMMARY")
         sp = doc.add_paragraph()
         sp.alignment = WD_ALIGN_PARAGRAPH.JUSTIFY
         sp.paragraph_format.space_before = Pt(0)
@@ -844,9 +1132,9 @@ def render_docx_bytes_from_resume_data(resume_data: Dict[str, Any], single_page:
         sp.paragraph_format.line_spacing = line_sp
         _style_run(sp.add_run(summary), body_pt, color=COLOR_BODY)
 
-    # 3. Core Skills & Technologies
+    # 3. Skills
     if skill_rows:
-        add_section_heading("CORE SKILLS & TECHNOLOGIES")
+        add_section_heading("Skills" if ats_mode else "CORE SKILLS & TECHNOLOGIES")
         for label, val_str in skill_rows:
             sp = doc.add_paragraph()
             sp.paragraph_format.space_before = Pt(0)
@@ -858,7 +1146,7 @@ def render_docx_bytes_from_resume_data(resume_data: Dict[str, Any], single_page:
     # 4. Experience
     experience = [j for j in (resume_data.get("experience") or []) if isinstance(j, dict)]
     if experience:
-        add_section_heading("EXPERIENCE")
+        add_section_heading("Experience" if ats_mode else "EXPERIENCE")
         for job in experience:
             role = str(job.get("role") or job.get("title") or "Software Engineer").strip()
             comp = str(job.get("company") or "").strip()
@@ -869,19 +1157,24 @@ def render_docx_bytes_from_resume_data(resume_data: Dict[str, Any], single_page:
             hp.paragraph_format.space_before = item_before
             hp.paragraph_format.space_after = Pt(0.5 if single_page else 1.5)
             hp.paragraph_format.keep_with_next = True
-            try:
-                hp.paragraph_format.tab_stops.add_tab_stop(Inches(printable_w), WD_TAB_ALIGNMENT.RIGHT)
-            except Exception:
-                pass
+            if not ats_mode:
+                try:
+                    hp.paragraph_format.tab_stops.add_tab_stop(Inches(printable_w), WD_TAB_ALIGNMENT.RIGHT)
+                except Exception:
+                    pass
 
             _style_run(hp.add_run(role), hdr_pt, bold=True, color=COLOR_PRIMARY)
             if comp:
-                _style_run(hp.add_run("  |  "), hdr_pt, color=COLOR_PIPE)
+                _style_run(hp.add_run(" | " if ats_mode else "  |  "), hdr_pt, color=COLOR_PIPE)
                 _style_run(hp.add_run(comp), hdr_pt, bold=True, color=COLOR_NAVY)
             if loc:
-                _style_run(hp.add_run(f" \u2022 {loc}"), max(7.2, body_pt - 0.3), color=COLOR_MUTED)
+                _style_run(hp.add_run(f" | {loc}" if ats_mode else f" \u2022 {loc}"), max(7.2, body_pt - 0.3), color=COLOR_MUTED)
             if dur:
-                _style_run(hp.add_run(f"\t{dur}"), max(7.4, body_pt - 0.2), bold=True, italic=True, color=COLOR_MUTED)
+                if ats_mode:
+                    _style_run(hp.add_run(" | "), hdr_pt, color=COLOR_PIPE)
+                    _style_run(hp.add_run(dur), max(7.4, body_pt - 0.2), italic=True, color=COLOR_MUTED)
+                else:
+                    _style_run(hp.add_run(f"\t{dur}"), max(7.4, body_pt - 0.2), bold=True, italic=True, color=COLOR_MUTED)
 
             bullets = [sanitize_bullet_text(b) for b in (job.get("bullets") or []) if sanitize_bullet_text(b)]
             if single_page and not resume_data.get("preview_typography"):
@@ -917,10 +1210,10 @@ def render_docx_bytes_from_resume_data(resume_data: Dict[str, Any], single_page:
                 if clean_b:
                     add_compact_bullet(clean_b)
 
-    # 6. Key Projects
+    # 6. Projects
     projects = [p for p in (resume_data.get("projects") or []) if isinstance(p, dict)]
     if projects:
-        add_section_heading("KEY PROJECTS")
+        add_section_heading("Projects" if ats_mode else "KEY PROJECTS")
         for proj in projects:
             pname = str(proj.get("name") or proj.get("title") or "Project").strip()
             tech = str(proj.get("technologies") or proj.get("tools") or "").strip()
@@ -930,7 +1223,7 @@ def render_docx_bytes_from_resume_data(resume_data: Dict[str, Any], single_page:
             pp.paragraph_format.space_before = item_before
             pp.paragraph_format.space_after = Pt(0.5 if single_page else 1.5)
             pp.paragraph_format.keep_with_next = True
-            if pmeta:
+            if pmeta and not ats_mode:
                 try:
                     pp.paragraph_format.tab_stops.add_tab_stop(Inches(printable_w), WD_TAB_ALIGNMENT.RIGHT)
                 except Exception:
@@ -940,7 +1233,11 @@ def render_docx_bytes_from_resume_data(resume_data: Dict[str, Any], single_page:
             if tech:
                 _style_run(pp.add_run(f" ({tech})"), max(7.6, body_pt), bold=True, italic=True, color=COLOR_NAVY)
             if pmeta:
-                _style_run(pp.add_run(f"\t{pmeta}"), max(7.4, body_pt - 0.2), italic=True, color=COLOR_MUTED)
+                if ats_mode:
+                    _style_run(pp.add_run(" | "), hdr_pt, color=COLOR_PIPE)
+                    _style_run(pp.add_run(pmeta), max(7.4, body_pt - 0.2), italic=True, color=COLOR_MUTED)
+                else:
+                    _style_run(pp.add_run(f"\t{pmeta}"), max(7.4, body_pt - 0.2), italic=True, color=COLOR_MUTED)
 
             bullets = [sanitize_bullet_text(b) for b in (proj.get("bullets") or []) if sanitize_bullet_text(b)]
             if single_page and not resume_data.get("preview_typography"):
@@ -948,7 +1245,7 @@ def render_docx_bytes_from_resume_data(resume_data: Dict[str, Any], single_page:
             for b in bullets:
                 add_compact_bullet(b)
 
-            proj_img_bytes = _decode_b64_image(proj.get("image") or proj.get("photo"))
+            proj_img_bytes = None if ats_mode else _decode_b64_image(proj.get("image") or proj.get("photo"))
             if proj_img_bytes:
                 try:
                     img_p = doc.add_paragraph()
@@ -962,20 +1259,24 @@ def render_docx_bytes_from_resume_data(resume_data: Dict[str, Any], single_page:
     # 7. Education
     education = [e for e in (resume_data.get("education") or []) if isinstance(e, dict)]
     if education:
-        add_section_heading("EDUCATION")
+        add_section_heading("Education" if ats_mode else "EDUCATION")
         for edu in education:
             edu_fmt = format_education_entry(edu)
             ep1 = doc.add_paragraph()
             ep1.paragraph_format.space_before = item_before
             ep1.paragraph_format.space_after = Pt(0)
             ep1.paragraph_format.keep_with_next = True
-            try:
-                ep1.paragraph_format.tab_stops.add_tab_stop(Inches(printable_w), WD_TAB_ALIGNMENT.RIGHT)
-            except Exception:
-                pass
+            if not ats_mode:
+                try:
+                    ep1.paragraph_format.tab_stops.add_tab_stop(Inches(printable_w), WD_TAB_ALIGNMENT.RIGHT)
+                except Exception:
+                    pass
             _style_run(ep1.add_run(edu_fmt["inst_line"]), hdr_pt, bold=True, color=COLOR_PRIMARY)
             if edu_fmt["year"]:
-                _style_run(ep1.add_run(f"\t{edu_fmt['year']}"), body_pt, bold=True, color=COLOR_PRIMARY)
+                if ats_mode:
+                    _style_run(ep1.add_run(f" | {edu_fmt['year']}"), body_pt, color=COLOR_PRIMARY)
+                else:
+                    _style_run(ep1.add_run(f"\t{edu_fmt['year']}"), body_pt, bold=True, color=COLOR_PRIMARY)
 
             ep2 = doc.add_paragraph()
             ep2.paragraph_format.space_before = Pt(0)
@@ -985,7 +1286,7 @@ def render_docx_bytes_from_resume_data(resume_data: Dict[str, Any], single_page:
     # 8. Certifications
     certs = [str(c).strip() for c in (resume_data.get("certifications") or []) if str(c).strip()]
     if certs:
-        add_section_heading("CERTIFICATIONS")
+        add_section_heading("Certifications" if ats_mode else "CERTIFICATIONS")
         for c in certs:
             add_compact_bullet(c)
 

@@ -106,6 +106,38 @@ class TestApiEndpoints(unittest.TestCase):
         self.assertIn("wordprocessingml", response.headers.get("content-type", ""))
         self.assertTrue(len(response.content) > 100)
 
+    def test_upload_and_parse_master_do_not_store_files_on_disk(self):
+        """Uploaded resumes must be processed strictly in memory with zero disk storage."""
+        import pymupdf
+
+        doc = pymupdf.open()
+        page = doc.new_page()
+        page.insert_text(
+            (72, 72),
+            "OM PANSARE\nom@example.com | Pune\nSUMMARY\nBackend Engineer.\nPROJECTS\nTaskFlow AI | FastAPI, PostgreSQL\n• Built REST APIs.",
+        )
+        pdf_bytes = doc.tobytes()
+        doc.close()
+
+        uploads_dir = BACKEND_DIR / "uploads"
+
+        res_parse = client.post(
+            "/api/parse-master-resume",
+            files={"resume": ("in_memory_check.pdf", pdf_bytes, "application/pdf")},
+        )
+        self.assertEqual(res_parse.status_code, 200)
+        self.assertIn("project_bank", res_parse.json()["master_resume"])
+        self.assertFalse(uploads_dir.exists())
+
+        res_upload = client.post(
+            "/api/upload",
+            data={"jd_method": "text", "jd_text": "Backend Engineer requiring Python and FastAPI"},
+            files={"resume": ("in_memory_check.pdf", pdf_bytes, "application/pdf")},
+        )
+        self.assertEqual(res_upload.status_code, 200)
+        self.assertIn("TaskFlow AI", res_upload.json()["resume_text"])
+        self.assertFalse(uploads_dir.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

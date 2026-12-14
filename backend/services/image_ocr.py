@@ -8,13 +8,87 @@ from PIL import Image, ImageEnhance, ImageFilter, ImageOps
 
 logger = logging.getLogger(__name__)
 
-async def _run_winocr(pil_img: Image.Image) -> str:
+async def _run_winocr_result(pil_img: Image.Image):
     try:
         import winocr
-        res = await winocr.recognize_pil(pil_img, "en")
-        return (res.text or "").strip()
+        return await winocr.recognize_pil(pil_img, "en")
     except Exception as e:
         logger.warning(f"winocr recognition failed: {e}")
+        return None
+
+
+async def _run_winocr(pil_img: Image.Image) -> str:
+    res = await _run_winocr_result(pil_img)
+    return (getattr(res, "text", "") or "").strip() if res else ""
+
+
+def extract_text_from_pil_image(pil_img: Image.Image) -> str:
+    """
+    Extract reading-order text lines from a PIL image using local Windows OCR,
+    preserving visual rows so right-aligned dates stay on the same line as roles/degrees.
+    """
+    async def _recognize():
+        return await _run_winocr_result(pil_img)
+
+    try:
+        try:
+            asyncio.get_running_loop()
+            import concurrent.futures
+            with concurrent.futures.ThreadPoolExecutor() as pool:
+                res = pool.submit(lambda: asyncio.run(_recognize())).result(timeout=20)
+        except RuntimeError:
+            res = asyncio.run(_recognize())
+
+        if not res:
+            return ""
+        ocr_lines = getattr(res, "lines", None) or []
+        if not ocr_lines:
+            return (getattr(res, "text", "") or "").strip()
+
+        positioned = []
+        for line in ocr_lines:
+            words = list(getattr(line, "words", None) or [])
+            txt = (getattr(line, "text", "") or "").strip()
+            if not txt:
+                continue
+            if words:
+                rect0 = words[0].bounding_rect
+                rect_last = words[len(words) - 1].bounding_rect
+                x0 = float(rect0.x)
+                y0 = float(rect0.y)
+                h0 = max(8.0, float(rect0.height))
+                x1 = float(rect_last.x) + float(rect_last.width)
+            else:
+                x0, y0, h0, x1 = 0.0, float(len(positioned) * 20), 16.0, 0.0
+            positioned.append((y0, x0, x1, h0, txt))
+
+        if not positioned:
+            return ""
+
+        positioned.sort(key=lambda item: (item[0], item[1]))
+        rows = []
+        for item in positioned:
+            y0, x0, x1, h0, txt = item
+            if rows:
+                prev_y = rows[-1][0][0]
+                tol = max(10.0, min(h0, rows[-1][0][3]) * 0.65)
+                if abs(y0 - prev_y) <= tol:
+                    rows[-1].append(item)
+                    continue
+            rows.append([item])
+
+        output_lines = []
+        for row in rows:
+            row.sort(key=lambda item: item[1])
+            parts = [row[0][4]]
+            for idx in range(1, len(row)):
+                gap = row[idx][1] - row[idx - 1][2]
+                sep = " | " if gap > 45 else " "
+                parts.append(sep + row[idx][4])
+            output_lines.append("".join(parts).strip())
+        return "\n".join(output_lines).strip()
+    except Exception as e:
+        logger.warning(f"extract_text_from_pil_image failed: {e}")
         return ""
 
 
